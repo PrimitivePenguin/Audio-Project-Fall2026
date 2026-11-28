@@ -57,10 +57,12 @@ class AudioExporter {
         if (missing.size) {
             throw new Error(`Required audio is unavailable: ${[...missing].join(', ')}. Wait for loading to finish or relink these samples in the Sample Rack, then try again.`);
         }
+        const master = { mix: engine.getChannelMix('master'), curves: new Map() };
         for (const { channelId, key, points } of engine.snapshotAutomation().lanes) {
+            if (channelId === 'master') master.curves.set(key, points);
             lanes.get(channelId)?.curves.set(key, points);
         }
-        for (const { mix, curves, startTime, endTime } of lanes.values()) {
+        const tailFor = ({ mix, curves, startTime, endTime }, scope) => {
             const firstTick = timeMap.tickAt(startTime);
             const lastTick = timeMap.tickAt(endTime);
             const peak = (key, throughTail = false) => {
@@ -72,16 +74,20 @@ class AudioExporter {
                     ? Math.max(max, point.value) : max,
                 Math.max(first, SequencerEngine.interpolateAutomation(points, last, false)));
             };
-            let tail = peak('reverbSend') > 0 ? REVERB_SECONDS : 0;
-            if (peak('delaySend') > 0) {
-                const feedback = peak('delayFeedback', true);
-                const repeats = feedback > 0 ? 1 + Math.ceil(Math.log(0.001) / Math.log(feedback)) : 1;
-                tail = Math.max(tail, Math.min(20, repeats * SequencerEngine.delaySeconds(mix.delayBeats, slowestBpm)));
-            }
-            end = Math.max(end, endTime + tail);
+            return window.JukeBoxEffects.all().reduce((tail, effect) => effect.scopes.includes(scope)
+                ? Math.max(tail, effect.tailSeconds?.(mix, peak, slowestBpm) ?? 0) : tail, 0);
+        };
+        let firstSignal = Infinity;
+        let lastSignal = 0;
+        for (const lane of lanes.values()) {
+            firstSignal = Math.min(firstSignal, lane.startTime);
+            lastSignal = Math.max(lastSignal, lane.endTime + tailFor(lane, 'channel'));
+        }
+        if (lanes.size) {
+            end = Math.max(end, lastSignal + tailFor({ ...master, startTime: firstSignal, endTime: lastSignal }, 'master'));
         }
         const frames = Math.max(1, Math.ceil(end * this.sampleRate));
-        return { frames, notes, clips, renderer, lanes, timeMap, bpm, masterGain: engine.masterGain?.gain.value ?? MASTER_GAIN };
+        return { frames, notes, clips, renderer, lanes, timeMap, bpm, master };
     }
 
     static checkBudget(plan) {
@@ -98,19 +104,18 @@ class AudioExporter {
         if (!Context) throw new Error('This browser does not support offline audio rendering.');
         this.checkBudget(plan);
         const context = new Context(2, plan.frames, this.sampleRate);
-        const master = context.createGain();
-        master.gain.value = plan.masterGain;
-        master.connect(context.destination);
         const outputs = new Map();
         const endTick = plan.timeMap.tickAt(plan.frames / this.sampleRate);
-        for (const [id, { mix, curves }] of plan.lanes) {
-            const strip = SequencerEngine.buildStrip(context, mix, master, plan.bpm);
-            outputs.set(id, strip.gain);
+        const build = ({ mix, curves }, output, scope) => {
+            const strip = SequencerEngine.buildStrip(context, mix, output, plan.bpm, scope);
             for (const [key, points] of curves) {
                 SequencerEngine.scheduleAutomationCurve(strip, mix, key, points, 0, endTick, plan.timeMap);
             }
-            SequencerEngine.scheduleDelayTempo(strip, mix.delayBeats, 0, endTick, plan.timeMap);
-        }
+            SequencerEngine.scheduleEffectTempo(strip, mix, 0, endTick, plan.timeMap);
+            return strip.gain;
+        };
+        const master = build(plan.master, context.destination, 'master');
+        for (const [id, lane] of plan.lanes) outputs.set(id, build(lane, master, 'channel'));
         for (const { event } of plan.notes) {
             plan.renderer.schedule(event, context, outputs.get(event.trackId));
         }

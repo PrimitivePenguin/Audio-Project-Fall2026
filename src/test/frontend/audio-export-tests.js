@@ -10,7 +10,7 @@ const scope = vm.createContext({ Blob, clearInterval, document: {
 function load(file) {
     vm.runInContext(fs.readFileSync(path.join(root, file), 'utf8'), scope, { filename: file });
 }
-for (const file of ['AudioArrangement.js', 'NoteSequence.js', 'SequencerEngine.js', 'AudioExporter.js',
+for (const file of ['AudioArrangement.js', 'NoteSequence.js', 'effects/EffectRegistry.js', 'effects/delay.js', 'effects/reverb.js', 'SequencerEngine.js', 'AudioExporter.js',
     'instruments/SynthInstrumentManager.js']) load(file);
 const { AudioExporter, SequencerEngine, AudioArrangement } = vm.runInContext(
     '({ AudioExporter, SequencerEngine, AudioArrangement })', scope);
@@ -37,6 +37,7 @@ class OfflineGraph {
     param() {
         const envelope = [];
         return { value: 0, envelope,
+            cancelScheduledValues() {},
             setValueAtTime: (...args) => envelope.push(args),
             linearRampToValueAtTime: (...args) => envelope.push(args),
             exponentialRampToValueAtTime: (...args) => envelope.push([...args, 'exponential'])
@@ -102,7 +103,7 @@ async function main() {
     engine.setLaneMuted(muted.id, true);
     engine.setChannelVolume(triangle.id, 0.6);
     engine.setChannelPan(triangle.id, -0.3);
-    engine.masterGain = { gain: { value: 0.4 } };
+    engine.setChannelVolume('master', 0.4);
 
     const arrangement = engine.arrangement;
     const lane = arrangement.addTrack();

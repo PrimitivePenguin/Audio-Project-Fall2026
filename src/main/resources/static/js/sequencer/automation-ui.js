@@ -6,13 +6,6 @@ function createAutomationUI(editorState, actions) {
 
     const AUTOMATION_HIT = 9;
 
-    const AUTOMATION_NAMES = {
-        volume: 'Volume', pan: 'Pan', cutoff: 'Filter cutoff', resonance: 'Filter resonance',
-        delaySend: 'Delay send', delayFeedback: 'Delay feedback', reverbSend: 'Reverb send'
-    };
-
-    const AUTOMATION_SPECS = Object.fromEntries(engine.automationParams().map((spec) => [spec.key, spec]));
-
     const automationPanel = getElement('automationPanel');
     const automationPlot = getElement('automationPlot');
 
@@ -53,7 +46,10 @@ function createAutomationUI(editorState, actions) {
 
     const autoSelection = () => ({ id: autoChannelSelect.value, key: autoParamSelect.value });
 
-    const autoEditable = () => automationPanel.open && editorState.databaseProject?.role !== 'VIEWER' && Boolean(autoChannelSelect.value);
+    const autoSpec = (id, key) => engine.automationParams(id).find((spec) => spec.key === key);
+    const autoLabel = (spec) => `${spec.groupLabel} · ${spec.label}`;
+    const autoEditable = () => automationPanel.open && editorState.databaseProject?.role !== 'VIEWER'
+        && Boolean(autoChannelSelect.value) && (autoParamSelect.value !== 'tempo' || engine.canEditTempoAutomation());
 
     const autoTop = AUTOMATION_PAD;
 
@@ -126,19 +122,16 @@ function createAutomationUI(editorState, actions) {
         ctx.fillRect(0, 0, width, height);
 
         const { id, key } = autoSelection();
-        const spec = AUTOMATION_SPECS[key];
+        const spec = autoSpec(id, key);
         if (!spec || !id) {
             return;
         }
-        const format = (value) => actions.formatMixerValue(key, value);
+        const format = (value) => actions.formatMixerValue(key, value, id);
         const scrollLeft = pianoViewport.scrollLeft;
         const points = editorState.autoGesture?.draft ?? engine.getAutomation(id, key);
         clearButton.disabled = !autoEditable() || !points.length;
 
-        // Value guides
-        ctx.lineWidth = 1;
-        ctx.strokeStyle = ROLL.rowLine;
-                 const sequence = engine.sequence;
+        const sequence = engine.sequence;
         const first = Math.max(0, Math.floor(scrollLeft / editorState.STEP_WIDTH));
         const endStep = Math.min(engine.totalSteps, (scrollLeft + Math.max(0, width - KEYBOARD_WIDTH)) / editorState.STEP_WIDTH);
         const last = Math.ceil(endStep);
@@ -264,7 +257,7 @@ function createAutomationUI(editorState, actions) {
         ctx.fillStyle = ROLL.text;
         ctx.font = '11px system-ui';
         ctx.textAlign = 'left';
-        ctx.fillText(AUTOMATION_NAMES[key], 6, 11);
+        ctx.fillText(autoLabel(autoSpec(id, key)), 6, 11);
         ctx.textAlign = 'right';
         ctx.fillText(format(spec.max), KEYBOARD_WIDTH - 6, autoTop + 24);
         ctx.fillText(format(spec.min), KEYBOARD_WIDTH - 6, autoBottom() - 4);
@@ -279,20 +272,21 @@ function createAutomationUI(editorState, actions) {
         const channel = [...autoChannelSelect.options].find((option) => option.value === id)?.textContent ?? id;
         actions.pushHistory({
             kind: 'automation', channelId: id, key, before, after,
-            label: `${channel} · ${AUTOMATION_NAMES[key]}`
+            label: `${channel} · ${autoLabel(autoSpec(id, key))}`
         });
-      actions.broadcastSync('SETTINGS_SYNC', id);
+        if (key === 'tempo') actions.syncEditorState();
+        actions.broadcastSync('SETTINGS_SYNC', id);
     }
 
     function removeAutomationPointAt(position) {
         const { id, key } = autoSelection();
         const before = engine.getAutomation(id, key);
-        const index = autoHit(before, AUTOMATION_SPECS[key], position);
+        const index = autoHit(before, autoSpec(id, key), position);
         if (index < 0) {
             return;
         }
         const after = before.filter((_, i) => i !== index);
-        engine.setAutomation(id, key, after);
+        if (!engine.setAutomation(id, key, after)) return;
         commitAutomation(id, key, before, after);
         autoHoverIndex = -1;
         drawAutomationLane();
@@ -304,7 +298,7 @@ function createAutomationUI(editorState, actions) {
         if (!autoEditable() || !before.length) {
             return;
         }
-        engine.clearAutomation(id, key);
+        if (!engine.clearAutomation(id, key)) return;
         commitAutomation(id, key, before, []);
     }
 
@@ -314,7 +308,7 @@ function createAutomationUI(editorState, actions) {
         }
         const { id, key, before, pointerId } = editorState.autoGesture;
         editorState.autoGesture = null;
-        engine.setAutomation(id, key, before);
+        if (key !== 'tempo') engine.setAutomation(id, key, before);
         if (automationCanvas.hasPointerCapture(pointerId)) {
             automationCanvas.releasePointerCapture(pointerId);
         }
@@ -322,21 +316,26 @@ function createAutomationUI(editorState, actions) {
     }
 
     function syncAutomationControls() {
-        const channels = actions.overviewTracks().map((track) => ({ id: track.id, name: track.name }));
+        const channels = [...actions.overviewTracks().map(({ id, name }) => ({ id, name })), { id: 'master', name: 'Master' }];
         const key = JSON.stringify(channels);
         if (key !== autoChannelsKey) {
             autoChannelsKey = key;
             const previous = autoChannelSelect.value;
             autoChannelSelect.replaceChildren(...channels.map(({ id, name }) => new Option(name, id)));
             autoChannelSelect.value = channels.some(({ id }) => id === previous) ? previous : (channels[0]?.id ?? '');
+            syncParameters();
         }
         drawAutomationLane();
     }
 
+    function syncParameters() {
+        const previous = autoParamSelect.value;
+        const specs = engine.automationParams(autoChannelSelect.value);
+        autoParamSelect.replaceChildren(...specs.map((spec) => new Option(autoLabel(spec), spec.key)));
+        autoParamSelect.value = specs.some(({ key }) => key === previous) ? previous : (specs[0]?.key ?? '');
+    }
+
     function bind() {
-        for (const spec of engine.automationParams()) {
-            autoParamSelect.append(new Option(AUTOMATION_NAMES[spec.key], spec.key));
-        }
         snapButton.type = 'button';
         snapButton.textContent = 'Snap';
         snapButton.title = 'Snap new and moved points to steps';
@@ -353,7 +352,7 @@ function createAutomationUI(editorState, actions) {
                 return;
             }
             const { id, key } = autoSelection();
-            const spec = AUTOMATION_SPECS[key];
+            const spec = autoSpec(id, key);
             const position = autoPointer(event);
             if (event.shiftKey) {
                 removeAutomationPointAt(position);
@@ -377,7 +376,7 @@ function createAutomationUI(editorState, actions) {
                     draft.sort((a, b) => a.tick - b.tick);
                     index = draft.findIndex((point) => point.tick === tick);
                 }
-                engine.setAutomation(id, key, draft);
+                if (key !== 'tempo') engine.setAutomation(id, key, draft);
             }
             editorState.autoGesture = { pointerId: event.pointerId, id, key, spec, before, draft, index };
             automationCanvas.setPointerCapture(event.pointerId);
@@ -393,7 +392,7 @@ function createAutomationUI(editorState, actions) {
                     return;
                 }
                 const { id, key } = autoSelection();
-                const index = autoHit(engine.getAutomation(id, key), AUTOMATION_SPECS[key], position);
+                const index = autoHit(engine.getAutomation(id, key), autoSpec(id, key), position);
                 automationCanvas.style.cursor = index >= 0 ? 'grab' : 'crosshair';
                 if (index !== autoHoverIndex) {
                     autoHoverIndex = index;
@@ -414,7 +413,7 @@ function createAutomationUI(editorState, actions) {
                 draft[index].tick = Math.min(highest, Math.max(lowest, autoTickOf(position.x)));
             }
             draft[index].value = autoPointerValue(spec, key, position.y);
-            engine.setAutomation(id, key, draft);
+            if (key !== 'tempo') engine.setAutomation(id, key, draft);
             drawAutomationLane();
         };
         automationCanvas.onpointerup = (event) => {
@@ -427,7 +426,9 @@ function createAutomationUI(editorState, actions) {
                 automationCanvas.releasePointerCapture(pointerId);
             }
             automationCanvas.style.cursor = 'grab';
-            commitAutomation(id, key, before, draft.map((point) => ({ ...point })));
+            if (autoEditable() && engine.setAutomation(id, key, draft)) {
+                commitAutomation(id, key, before, engine.getAutomation(id, key));
+            }
             drawAutomationLane();
         };
         automationCanvas.onpointercancel = cancelAutomationGesture;
@@ -439,7 +440,13 @@ function createAutomationUI(editorState, actions) {
             }
         };
         clearButton.onclick = () => actions.runEditorAction(clearAutomationLane);
-        autoChannelSelect.onchange = autoParamSelect.onchange = () => {
+        autoChannelSelect.onchange = () => {
+            cancelAutomationGesture();
+            syncParameters();
+            autoParamSelect.onchange();
+        };
+        autoParamSelect.onchange = () => {
+            cancelAutomationGesture();
             autoHoverIndex = -1;
             drawAutomationLane();
         };

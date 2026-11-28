@@ -73,6 +73,7 @@ function createProjectUI(editorState, actions) {
         try {
             // Transport is local. Stop before replacing models to release old voices and clips.
             actions.stopPlayback();
+            actions.cancelAutomationGesture();
             engine.arrangement = new AudioArrangement();
             engine.replaceSequence(sequence);
             engine.arrangement = next;

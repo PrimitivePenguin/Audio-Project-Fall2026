@@ -70,8 +70,10 @@ function createHistory(editorState, actions) {
 
     function restoreTrackHistory(entry, side) {
         if (entry.kind === 'automation') {
-            engine.setAutomation(entry.channelId, entry.key, entry[side]);
-            actions.renderPianoRoll();
+            if (!engine.setAutomation(entry.channelId, entry.key, entry[side])) {
+                throw new Error('Stop playback before changing tempo automation.');
+            }
+            actions.syncEditorState();
             actions.showStatus(`${side === 'before' ? 'Undo' : 'Redo'}: automation (${entry.label}).`);
             return;
         }

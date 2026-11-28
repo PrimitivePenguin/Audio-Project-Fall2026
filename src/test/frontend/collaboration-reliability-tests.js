@@ -78,7 +78,7 @@ test('reconnect reconciles an accepted in-flight snapshot and preserves a newer 
     assert.equal(conflicts.length, 2);
 });
 
-test('remote snapshots are validated before the editor changes, then apply note-off velocity and mute', async () => {
+test('remote snapshots validate first and restore mute, instruments, master mix and tempo', async () => {
     const StompJs = transport();
     const snapshot = {
         name: 'Original', ppq: 480, stepCount: 16, tracks: [{ id: 'piano', name: 'Piano', channel: 0, program: 0 }],
@@ -100,7 +100,15 @@ test('remote snapshots are validated before the editor changes, then apply note-
     assert.equal(h.engine.sequence.notes.length, 0);
     const output = h.engine.laneOutput('piano');
     const valid = { ...snapshot, stepCount: 24, loopEnd: 24, mutedLanes: ['piano'],
-        instruments: { version: 1, drums: { tracks: [{ id: 'drum-kick', volume: 0.4, pan: -0.5, steps: [true] }] } },
+        tempos: [{ ticks: 0, bpm: 90 }],
+        instruments: { version: 1,
+            drums: { tracks: [{ id: 'drum-kick', volume: 0.4, pan: -0.5, steps: [true] }] },
+            mixer: { master: { volume: 0.45, pan: -0.25 }, tracks: [{ trackId: 'piano', delaySend: 0.3 }] },
+            automation: { version: 1, baseBpm: 120, lanes: [
+                { channelId: 'master', key: 'tempo', points: [{ tick: 0, value: 90 }] },
+                { channelId: 'master', key: 'pan', points: [{ tick: 0, value: 0.5 }] }
+            ] }
+        },
         notes: [{ id: 'note', midi: 60, ticks: 0, durationTicks: 120, noteOffVelocity: 77 }] };
     ws.event({ type: 'REST_SYNC', revision: 3, name: 'Changed', snapshot: JSON.stringify(valid) });
     assert.equal(h.engine.sequence.name, 'Changed');
@@ -109,6 +117,11 @@ test('remote snapshots are validated before the editor changes, then apply note-
     assert.equal(h.scope.window.jukeboxDrums.getVolume('drum-kick'), 0.4);
     assert.equal(h.scope.window.jukeboxDrums.getPan('drum-kick'), -0.5);
     assert.equal(h.engine.laneGains.get('piano').gain.value, 0);
+    assert.equal(h.engine.masterGain.gain.value, 0.45);
+    assert.equal(h.engine.getChannelMix('piano').delaySend, 0.3);
+    assert.equal(h.engine.automationValueAt('master', 'pan', 0), 0.5);
+    assert.equal(h.engine.bpm, 90);
+    assert.equal(h.elements.bpm.disabled, true);
     assert.ok(output);
     ws.event({ type: 'REST_SYNC', revision: 2, name: 'Stale', snapshot: JSON.stringify(snapshot) });
     assert.equal(h.engine.sequence.name, 'Changed');

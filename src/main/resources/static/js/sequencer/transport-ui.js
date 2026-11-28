@@ -25,10 +25,12 @@ function createTransportUI(editorState, actions) {
         actions.updateTrackActions();
         getElement('renameMidiTrack').disabled = busy || Boolean(editorState.trackGesture) || !actions.activeTrack();
         getElement('trackName').disabled = busy || !actions.activeTrack();
-        bpmInput.disabled = engine.sequence.tempos.length > 1 || (busy && engine.arrangement.clips.size > 0);
+        const tempoAutomated = engine.hasAutomation('master', 'tempo');
+        bpmInput.disabled = tempoAutomated || engine.sequence.tempos.length > 1 || (busy && engine.arrangement.clips.size > 0);
         bpmInput.min = bpmInput.disabled ? '' : '40';
         bpmInput.max = bpmInput.disabled ? '' : '240';
-        getElement('tempoInfo').textContent = engine.sequence.tempos.length > 1
+        getElement('tempoInfo').textContent = tempoAutomated ? 'Tempo automation active. Edit or clear the Master Tempo lane.'
+            : engine.sequence.tempos.length > 1
             ? 'Imported tempo map active; BPM editing disabled.'
             : bpmInput.disabled ? 'Pause or stop before changing BPM with audio clips.'
             : 'BPM edits replace the constant tempo (40–240).';
@@ -96,6 +98,7 @@ function createTransportUI(editorState, actions) {
             actions.showStatus('Paused. Space or Resume continues from this position.');
             return;
         }
+        actions.cancelAutomationGesture();
         const requestId = ++playRequestId;
         editorState.isStartingPlayback = true;
         updateTransportControls();

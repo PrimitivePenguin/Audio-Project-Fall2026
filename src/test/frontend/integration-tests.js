@@ -340,13 +340,13 @@ async function databaseHarness(data = savedData(), role = 'EDITOR', saveStatus =
         const { engine, elements } = h;
         const mixer = elements.trackMixer;
         const rowIds = () => mixer.children.map((row) => row.dataset.trackId);
-        const sliders = (id) => mixer.children.find((row) => row.dataset.trackId === id).children
+        const sliders = (id) => mixer.children.find((row) => row.dataset.trackId === id).children.find((node) => node.className === 'mix-core').children
             .filter((node) => node.tagName === 'LABEL' && node.children[1].type === 'range').map((label) => label.children[1]);
         const set = (slider, value) => {
             slider.value = String(value);
             slider.listeners.input();
         };
-        assert.deepEqual(rowIds(), data.arrangement.laneOrder);
+        assert.deepEqual(rowIds(), ['master', ...data.arrangement.laneOrder]);
         const editor = h.readyEvents[0].detail.editor;
         editor.setWorkspace('tracks', null);
         elements.addAudioTrack.onclick();
@@ -361,11 +361,11 @@ async function databaseHarness(data = savedData(), role = 'EDITOR', saveStatus =
         canvas.onpointerdown(start);
         canvas.onpointermove(finish);
         canvas.onpointerup(finish);
-        assert.deepEqual(rowIds(), [added, ...data.arrangement.laneOrder]);
+        assert.deepEqual(rowIds(), ['master', added, ...data.arrangement.laneOrder]);
         const remove = (name) => elements.laneControls.children.find((button) => button.getAttribute('aria-label') === `Delete track ${name}`);
         remove('Percussion').onclick();
         assert.ok(!elements.deleteTrackDialog.open);
-        assert.deepEqual(rowIds(), data.arrangement.laneOrder);
+        assert.deepEqual(rowIds(), ['master', ...data.arrangement.laneOrder]);
 
         engine.initContext();
         const buffer = engine.audioContext.createBuffer(1, 48000, 48000);
@@ -406,6 +406,49 @@ async function databaseHarness(data = savedData(), role = 'EDITOR', saveStatus =
         assert.deepEqual(reopened.elements.trackMixer.children.map((row) => row.dataset.trackId), rowIds());
         elements.addMidiTrack.onclick();
         assert.equal(rowIds().at(-1), engine.sequence.tracks.at(-1).id);
+    });
+
+    await test('Master controls and Tempo automation survive history and a project reload', async () => {
+        const { h, requests } = await databaseHarness(savedData());
+        const { engine, elements, scope } = h;
+        const master = elements.trackMixer.children[0];
+        assert.equal(master.getAttribute('aria-label'), 'Master');
+        assert.equal(master.children.filter((node) => node.tagName === 'DETAILS').length, 0);
+        const slider = master.children.find((node) => node.className === 'mix-core').children[0].children[1];
+        slider.value = '0.35';
+        slider.listeners.input();
+        assert.equal(engine.getChannelMix('master').volume, 0.35);
+        assert.equal(engine.getChannelMix('lead-stable').volume, 1);
+        const channel = scope.document.getElementById('automationChannel');
+        const parameter = scope.document.getElementById('automationParameter');
+        channel.value = 'master';
+        channel.onchange();
+        assert.ok(parameter.options.some((option) => option.value === 'tempo'));
+        assert.ok(!parameter.options.some((option) => option.value === 'delaySend'));
+        parameter.value = 'tempo';
+        parameter.onchange();
+        const canvas = elements.automationCanvas;
+        const point = { ...h.pointer(180, 14), button: 0 };
+        const baseBpm = engine.bpm;
+        canvas.onpointerdown(point);
+        canvas.onpointerup(point);
+        assert.equal(engine.hasAutomation('master', 'tempo'), true);
+        assert.equal(elements.bpm.disabled, true);
+        assert.throws(() => engine.setBpm(120), /Tempo automation/);
+        elements.undoNotes.onclick();
+        assert.equal(engine.hasAutomation('master', 'tempo'), false);
+        assert.equal(engine.bpm, baseBpm);
+        assert.equal(elements.bpm.disabled, false);
+        elements.redoNotes.onclick();
+        assert.equal(elements.bpm.disabled, true);
+        await elements.saveProject.onclick();
+        const saved = JSON.parse(JSON.parse(requests.at(-1).body).projectData);
+        const { h: reopened } = await databaseHarness(saved);
+        assert.equal(reopened.engine.getChannelMix('master').volume, 0.35);
+        assert.equal(JSON.stringify(reopened.engine.snapshotAutomation()), JSON.stringify(engine.snapshotAutomation()));
+        assert.equal(reopened.elements.bpm.disabled, true);
+        reopened.engine.clearAutomation('master', 'tempo');
+        assert.equal(reopened.engine.bpm, baseBpm);
     });
 
     await test('audio lane deletion confirms clips, preserves rack assets, and restores order and mix in one Undo', async () => {

@@ -312,7 +312,7 @@ function createEditorHarness(pixelRatio = 1, options = {}) {
         'NoteSequence.js',
         'AudioArrangement.js',
         'SampleAssetStore.js',
-        'SequencerEngine.js',
+        'effects/EffectRegistry.js', 'effects/delay.js', 'effects/reverb.js', 'SequencerEngine.js',
         'midi-io.js',
         'PianoRollEditor.js',
         'TrackOverview.js',

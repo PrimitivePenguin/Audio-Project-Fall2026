@@ -4,6 +4,9 @@
 <pre id="result">Running…</pre>
 <script src="/js/NoteSequence.js"></script>
 <script src="/js/AudioArrangement.js"></script>
+<script src="/js/effects/EffectRegistry.js"></script>
+<script src="/js/effects/delay.js"></script>
+<script src="/js/effects/reverb.js"></script>
 <script src="/js/SequencerEngine.js"></script>
 <script src="/js/AudioExporter.js"></script>
 <script>
@@ -83,6 +86,25 @@
         const mp3 = await AudioExporter.encode(changed, 'mp3');
         check(wav.size > 44 && mp3.size > 100, 'both encoders consume the processed stereo render');
         check(automated.engine.audioContext === null, 'offline render leaves the live context untouched');
+        const master = fixture(1100);
+        const unity = await render(master.engine);
+        master.engine.setChannelVolume('master', 0.35);
+        const half = await render(master.engine);
+        check(Math.abs(rms(half, 0, 0.2, 0.4) / rms(unity, 0, 0.2, 0.4) - 0.5) < 0.01, 'master gain scales the summed output');
+        master.engine.setAutomation('master', 'volume', [{ tick: 0, value: 0 }, { tick: 480, value: 1 }]);
+        master.engine.setAutomation('master', 'pan', [{ tick: 0, value: -1 }, { tick: 480, value: 1 }]);
+        const masterAutomated = await render(master.engine);
+        check(rms(masterAutomated, 1, 0.7, 0.8) > rms(masterAutomated, 0, 0.7, 0.8) * 20
+            && rms(masterAutomated, 0, 0.01, 0.04) < rms(masterAutomated, 1, 0.7, 0.8) / 8, 'master gain and pan automate the entire output');
+
+        const tempoPulse = fixture(600, 0.03);
+        const { engine, lane } = tempoPulse;
+        engine.setAutomation('master', 'tempo', [{ tick: 0, value: 60 }]);
+        engine.setChannelParam(lane, 'delaySend', 0.8);
+        engine.setChannelParam(lane, 'delayBeats', 0.5);
+        const tempoEcho = await render(engine);
+        check(rms(tempoEcho, 0, 0.505, 0.53) > 0.01 && rms(tempoEcho, 0, 0.25, 0.30) < 0.0001,
+            'compiled master tempo controls offline delay');
         document.title = `PASS ${passed.length} JukeBox PCM checks`;
         result.textContent = passed.join('\n');
     } catch (error) {

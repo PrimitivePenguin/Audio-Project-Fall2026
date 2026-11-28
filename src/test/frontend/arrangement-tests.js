@@ -222,7 +222,7 @@ const tests = [
     }],
     ['rack is docked and MIDI and blank drops add audio lanes without consuming assets', async () => {
         const html = fs.readFileSync(path.join(__dirname, '../../main/resources/static/index.html'), 'utf8');
-        assert.match(html, /<details id="sampleRack" class="sample-dock" open hidden>/);
+        assert.match(html, /<details id="sampleRack" class="workspace-dock sample-dock" open hidden>/);
         assert.ok(html.indexOf('id="sampleRack"') > html.indexOf('id="pianoViewport"'));
         const h = createEditorHarness();
         note(h);
@@ -621,21 +621,21 @@ const tests = [
         const source = h.engine.audioContext.sources.find((item) => item.buffer === asset.buffer);
         const midi = midiOutputs[0];
         const audioMute = h.engine.laneGains.get(lane.id);
-        assert.equal(source.destination.destination.destination, audioMute);
+        assert.equal(source.destination.destination.destination.destination, audioMute);
         assert.notEqual(midi, source.destination);
         mute('Mute Audio').onclick();
         assert.equal(mute('Mute Audio').getAttribute('aria-pressed'), 'true');
         assert.equal(audioMute.gain.value, 0);
-        assert.equal(midi.destination.destination.gain.value, 1);
+        assert.equal(midi.destination.destination.destination.gain.value, 1);
         assert.equal(source.stopTime, undefined);
         mute('Mute Piano').onclick();
-        assert.equal(midi.destination.destination.gain.value, 0);
+        assert.equal(midi.destination.destination.destination.gain.value, 0);
         mute('Mute Audio').onclick();
         assert.equal(audioMute.gain.value, 1);
         h.engine.pause();
         await h.engine.play();
         assert.equal(h.engine.audioContext.sources.at(-1).destination, source.destination);
-        assert.equal(midiOutputs.at(-1).destination.destination.gain.value, 0);
+        assert.equal(midiOutputs.at(-1).destination.destination.destination.gain.value, 0);
         h.engine.stop();
         h.paint();
         const color = h.TrackOverview.color(asset.id);

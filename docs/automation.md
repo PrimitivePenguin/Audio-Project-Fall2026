@@ -9,7 +9,7 @@ exist comes from the effect registry; see [effects](effects.md).
 ## Files
 
 - `SequencerEngine` (lane storage, interpolation, scheduling, persistence helpers)
-- `static/js/sequencer-ui.js` (automation lane editor, undo/redo, save/load)
+- `static/js/sequencer/automation-ui.js`, `history.js` and `project-ui.js` (lane editor, history and snapshots)
 - `static/css/sequencer.css` (`.automation-panel`, `.automation-toolbar`, `.automation-canvas`)
 
 ## Data model
@@ -21,7 +21,7 @@ so they have no lanes.
 
 - Values are linearly interpolated between points. Before the first point a lane
   holds its first value, and after the last point it holds its last value.
-- Parameters marked `log` (cutoff, distortion tone) are interpolated and drawn on
+- Parameters marked `log` (such as cutoff) are interpolated and drawn on
   a log scale, so sweeps move evenly in pitch.
 - A lane holds at most 2000 points. Values are clamped to the parameter's range,
   ticks are rounded and clamped to 0 or above, and later duplicates of a tick win.
@@ -39,19 +39,11 @@ effect with `automatable: true` parameters appears here automatically.
 | `pan` | all | -1 to 1 | linear |
 | `cutoff` | all | 20 to 20000 Hz | log |
 | `resonance` | all | 0 to 15 dB | linear |
-| `distDrive`, `distMix` | all | 0 to 1 | linear |
-| `distTone` | all | 500 to 20000 Hz | log |
-| `compThreshold` | all | -60 to 0 dB | linear |
-| `compRatio` | all | 1 to 20 | linear |
-| `compMakeup` | all | 0 to 24 dB | linear |
-| `limThreshold` | master | -24 to 0 dB | linear |
 | `delaySend`, `reverbSend` | lanes | 0 to 1 | linear |
 | `delayFeedback` | lanes | 0 to 0.9 | linear |
 | `tempo` | master | 40 to 240 BPM | linear |
 
-Not automatable: filter type (switching it can click), delay time (it would
-warble the pitch of the repeats), and the compressor and limiter attack and
-release times.
+Filter type and delay time are fixed controls. Delay time follows the tempo map.
 
 ## Engine API
 
@@ -73,13 +65,10 @@ points. Invalid individual points are skipped. Tempo has extra rules, below.
 
 ## Playback
 
-For every scheduled 16th step, `scheduleStep` calls `#scheduleAutomation`, which
-evaluates each lane at the step's start and end tick. It asks the owning module
-for the parameter's `AudioParam`s (`targets(key)`), converts the value with the
-module's `map` if it has one (for example dB to linear gain), then schedules
-`setValueAtTime(start)` and a ramp to the end value at the step's audio times.
-The ramp is exponential for `log` parameters with positive values and linear
-otherwise.
+For every scheduled sixteenth, the engine schedules automation ramps at the
+interval boundaries, any automation points inside the interval, and any tempo
+changes inside the interval. Cutoff uses exponential ramps. Offline WAV and MP3
+rendering uses the same curves over the full song, including effect decay.
 
 - A partial first step (after resume or seek) starts the curve at the chosen
   tick, not the step boundary.
@@ -98,24 +87,24 @@ otherwise.
 ## Tempo automation
 
 A Tempo lane exists on the master only. It is not scheduled like other lanes:
-editing it compiles it into `sequence.tempos` as a staircase, one event per 16th
-step (or per stride on very long lanes, capped at 2048 events), so playback and
+editing it compiles it into `sequence.tempos` as a staircase at authored ticks
+and up to 2048 interpolated sixteenth-step samples, so playback and
 export use the existing tempo-map code.
 
-- Editing a tempo lane is allowed only while stopped. A rejected edit shows a
-  status message, and a rejected Undo or Redo keeps its history entry.
-- An imported tempo map is protected: a tempo lane cannot be drawn over it.
+- Tempo editing requires paused or stopped playback. A rejected Undo or Redo
+  keeps its history entry.
+- Tempo automation cannot replace a multi-event imported tempo map. Clear the
+  tempo lane before importing or removing MIDI.
 - While a tempo lane exists, `setBpm()` throws and the BPM field is disabled.
   Clearing the lane restores a constant tempo using the base BPM.
-- Loading a project does not recompile the lane, since the saved tempo map
-  already contains the result. The base BPM comes from the map's first event.
-- The delay follows the base BPM, not the automated tempo.
+- Project snapshots store the tempo curve and its base BPM. The same compiler
+  rebuilds the map when a project is restored.
+- Delay follows the effective tempo during playback and export.
 
 ## Lane editor
 
 The canvas sits under the piano roll and shares its horizontal scroll and zoom,
-so lane points line up with notes above. Pick a channel (the master is listed
-first) and a parameter ("Group · Parameter") from the toolbar. The parameter list
+so lane points line up with notes above. Pick a lane or Master and a parameter ("Group · Parameter") from the toolbar. The parameter list
 is rebuilt when the channel changes, and the channel list when tracks are added,
 removed, renamed or reordered.
 
@@ -131,10 +120,10 @@ removed, renamed or reordered.
 - With nothing drawn, a dashed line shows where the mixer slider (or, for tempo,
   the base BPM) currently sits.
 - Pan snaps to center near zero for easy centering.
-- Grid lines follow the same meter marks and zoom as the piano roll. The shaded
-  region marks the area outside the loop, and the playhead follows playback.
-- With Snap on, playback matches the drawn curve exactly. With Snap off, a point
-  inside a step rounds the curve slightly, because ramps are scheduled per step.
+- The shaded region marks the area outside the loop, and the playhead follows
+  playback.
+- Snap changes the point placement grid. With Snap off, the scheduler applies
+  points at their stored ticks, including points between sixteenth boundaries.
 - Viewers can see lanes but cannot edit them.
 - Edits are broadcast to collaborators when a gesture is committed.
 - The panel is marked `data-daw-controls` and `data-daw-pointer-inputs`, so the
@@ -172,12 +161,11 @@ no `automation` key and load with no lanes.
   history, as it does for notes.
 - Tempo lanes are a per-step staircase, and how audio clips behave when the tempo
   changes under them depends on `AudioArrangement`.
-- Audio export does not apply automation.
 
 ## Manual testing
 
 1. On a synth track, draw a Cutoff lane from high to low and play: a filter
-   sweep. Draw a Distortion Mix lane and a Master Volume fade-out.
+   sweep. Draw a Delay Send lane and a Master Volume fade-out.
 2. Pause mid-lane and Resume. Pause, drag the ruler cursor, and Resume: the
    parameter jumps to the right value for that position. A loop wrap restarts
    the lane at the loop start.
@@ -186,7 +174,7 @@ no `automation` key and load with no lanes.
 5. Add, drag, delete and clear points, then Undo and Redo each.
 6. Press Escape mid-drag: the lane returns to its previous shape.
 7. Draw a Tempo lane from 100 to 140 BPM and play it. Try drawing one while
-   playing, and over an imported tempo map: both are refused with a message.
+   playing, and over an imported tempo map: both are disabled.
    Clear it and confirm the BPM field works again.
 8. Delete a track that has lanes, then Undo: the lanes come back.
 9. Save, reload, and confirm lanes return. Open as a Viewer: lanes display but

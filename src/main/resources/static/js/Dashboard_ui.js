@@ -118,53 +118,128 @@ document.addEventListener('DOMContentLoaded', async () => {
             renameBtn.textContent = 'Rename';
             renameBtn.type = 'button';
             renameBtn.style.marginRight = '8px';
-            renameBtn.onclick = async () => {
-                const newName = prompt('Enter new project name:', proj.name);
-                if (newName && newName.trim()) {
-                    try {
-                        await manager.renameProject(proj.id, newName.trim(), proj.version);
-                        await renderList();
-                        showStatus('Project renamed successfully.');
-                    } catch (err) {
-                        showStatus(`Rename failed: ${err.message}`);
-                    }
+
+            const renameForm = document.createElement('form');
+            renameForm.className = 'rename-project-form';
+            renameForm.hidden = true;
+
+            const renameLabel = document.createElement('label');
+            renameLabel.textContent = 'New name';
+            const renameInput = document.createElement('input');
+            renameInput.type = 'text';
+            renameInput.value = proj.name;
+            renameInput.required = true;
+            renameInput.maxLength = 200;
+            renameInput.setAttribute('aria-label', `New name for ${proj.name}`);
+
+            const saveRenameBtn = document.createElement('button');
+            saveRenameBtn.type = 'submit';
+            saveRenameBtn.textContent = 'Save';
+
+            const cancelRenameBtn = document.createElement('button');
+            cancelRenameBtn.type = 'button';
+            cancelRenameBtn.textContent = 'Cancel';
+            cancelRenameBtn.className = 'secondary';
+
+            renameBtn.onclick = () => {
+                renameForm.hidden = false;
+                renameBtn.hidden = true;
+                renameInput.focus();
+                renameInput.select();
+            };
+            cancelRenameBtn.onclick = () => {
+                renameForm.hidden = true;
+                renameBtn.hidden = false;
+                renameInput.value = proj.name;
+            };
+            renameForm.onsubmit = async event => {
+                event.preventDefault();
+                const newName = renameInput.value.trim();
+                if (!newName) {
+                    renameInput.focus();
+                    return;
+                }
+                saveRenameBtn.disabled = true;
+                try {
+                    await manager.renameProject(proj.id, newName, proj.version);
+                    await renderList();
+                    showStatus('Project renamed successfully.');
+                } catch (err) {
+                    showStatus(`Rename failed: ${err.message}`);
+                    saveRenameBtn.disabled = false;
                 }
             };
+            renameLabel.appendChild(renameInput);
+            renameForm.append(renameLabel, saveRenameBtn, cancelRenameBtn);
 
             const shareBtn = document.createElement('button');
             shareBtn.textContent = 'Share';
             shareBtn.type = 'button';
             shareBtn.style.marginRight = '8px';
-            shareBtn.onclick = async () => {
-                const usernameOrEmail = prompt('Username or email to add:');
-                const role = prompt('Role: EDITOR or VIEWER', 'VIEWER');
-                if (!usernameOrEmail || !['EDITOR', 'VIEWER'].includes(role)) {
-                    showStatus('Share failed: enter a username/email and role EDITOR or VIEWER.');
-                    return;
-                }
-                try {
-                    await manager.shareProject(proj.id, usernameOrEmail.trim(), role);
-                    showStatus('Project shared successfully.');
-                } catch (err) {
-                    showStatus(`Share failed: ${err.message}`);
-                }
+            shareBtn.onclick = () => {
+                window.location.href = `/project/${proj.id}/share`;
             };
 
-            // Delete button
             const deleteBtn = document.createElement('button');
             deleteBtn.textContent = 'Delete';
             deleteBtn.type = 'button';
-            deleteBtn.onclick = async () => {
-                if (confirm(`Delete project "${proj.name}"?`)) {
+            deleteBtn.className = 'delete-project-button';
+
+            const deleteForm = document.createElement('form');
+            deleteForm.className = 'delete-project-form';
+            deleteForm.hidden = true;
+
+            const deleteLabel = document.createElement('label');
+            deleteLabel.textContent = `Type "${proj.name}" to delete:`;
+            const deleteNameInput = document.createElement('input');
+            deleteNameInput.type = 'text';
+            deleteNameInput.required = true;
+            deleteNameInput.autocomplete = 'off';
+            deleteNameInput.setAttribute('aria-label', `Confirm deletion of ${proj.name}`);
+
+            const confirmDeleteBtn = document.createElement('button');
+            confirmDeleteBtn.type = 'submit';
+            confirmDeleteBtn.textContent = 'Confirm Delete';
+
+            const cancelDeleteBtn = document.createElement('button');
+            cancelDeleteBtn.type = 'button';
+            cancelDeleteBtn.textContent = 'Cancel';
+            cancelDeleteBtn.className = 'secondary';
+
+            deleteBtn.onclick = () => {
+                deleteForm.hidden = false;
+                deleteBtn.hidden = true;
+                deleteNameInput.focus();
+            };
+            cancelDeleteBtn.onclick = () => {
+                deleteForm.hidden = true;
+                deleteBtn.hidden = false;
+                deleteNameInput.value = '';
+            };
+            deleteForm.onsubmit = async event => {
+                event.preventDefault();
+                if (deleteNameInput.value.trim() !== proj.name) {
+                    showStatus(`Deletion cancelled: enter the exact project name "${proj.name}".`);
+                    deleteNameInput.select();
+                    return;
+                }
+                confirmDeleteBtn.disabled = true;
+                try {
                     const success = await manager.deleteProject(proj.id);
                     if (success) {
                         await renderList();
                         showStatus('Project deleted.');
                     } else {
                         showStatus('Failed to delete project.');
+                        confirmDeleteBtn.disabled = false;
                     }
+                } catch (err) {
+                    showStatus(`Delete failed: ${err.message}`);
+                    confirmDeleteBtn.disabled = false;
                 }
             };
+            deleteLabel.appendChild(deleteNameInput);
+            deleteForm.append(deleteLabel, confirmDeleteBtn, cancelDeleteBtn);
 
             const leaveBtn = document.createElement('button');
             leaveBtn.textContent = 'Leave';
@@ -193,7 +268,7 @@ document.addEventListener('DOMContentLoaded', async () => {
                 buttonGroup.append(leaveBtn);
             }
             buttonGroup.append(deleteBtn);
-            li.append(info, buttonGroup);
+            li.append(info, buttonGroup, renameForm, deleteForm);
             projectList.appendChild(li);
         });
         showStatus('Ready.');

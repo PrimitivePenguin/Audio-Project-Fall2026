@@ -112,7 +112,16 @@ public class ProjectController {
     public ResponseEntity<?> collaborators(@PathVariable UUID projectId, HttpSession session) {
         Integer userId = currentUser(session);
         if (userId == null) return unauthorized();
-        return ResponseEntity.ok(projectService.collaborators(projectId, userId));
+        List<Map<String, Object>> collaborators = projectService.collaborators(projectId, userId).stream()
+                .map(collaborator -> {
+                    Map<String, Object> response = new HashMap<>();
+                    response.put("userId", collaborator.getUserId());
+                    response.put("role", collaborator.getRole());
+                    response.put("displayName", projectService.collaboratorDisplayName(collaborator.getUserId()));
+                    return response;
+                })
+                .toList();
+        return ResponseEntity.ok(collaborators);
     }
 
     @PostMapping("/{projectId}/collaborators")

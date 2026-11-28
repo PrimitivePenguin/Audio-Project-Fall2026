@@ -35,6 +35,54 @@ body.dashboard-page {
 .dashboard-page li > span { min-width: 0; flex: 1 1 220px; }
 .dashboard-page li > div { display: flex; flex-wrap: wrap; gap: 4px; }
 .dashboard-page li button { white-space: normal; }
+.dashboard-page .delete-project-form {
+    flex-basis: 100%;
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-top: 8px;
+    padding: 10px;
+    border: 1px solid #dcaaaa;
+    border-radius: 6px;
+    background: #fff5f5;
+}
+.dashboard-page .delete-project-form[hidden] { display: none; }
+.dashboard-page .delete-project-form label {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    color: #7d2525;
+    font-weight: 600;
+}
+.dashboard-page .delete-project-form input { width: 220px; }
+.dashboard-page .delete-project-form button {
+    padding: 8px 12px;
+}
+.dashboard-page .rename-project-form {
+    flex-basis: 100%;
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-top: 8px;
+    padding: 10px;
+    border: 1px solid #b8c7d8;
+    border-radius: 6px;
+    background: #f5f8fc;
+}
+.dashboard-page .rename-project-form[hidden] { display: none; }
+.dashboard-page .rename-project-form label {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    color: #213047;
+    font-weight: 600;
+}
+.dashboard-page .rename-project-form input { width: 220px; }
+.dashboard-page .rename-project-form button {
+    padding: 8px 12px;
+}
 @media (max-width: 650px) {
     .dashboard-content { margin: 8px auto; padding: 12px; }
 }

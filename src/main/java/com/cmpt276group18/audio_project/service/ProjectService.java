@@ -91,6 +91,13 @@ public class ProjectService {
         return collaboratorRepository.findByProjectId(projectId);
     }
 
+    public String collaboratorDisplayName(Integer userId) {
+        return userRepository.findById(userId)
+                .map(user -> user.getUsername() != null && !user.getUsername().isBlank()
+                        ? user.getUsername() : user.getEmail())
+                .orElse("Unknown user");
+    }
+
     @Transactional
     public ProjectCollaborator addCollaborator(UUID projectId, Integer ownerId,
                                                String userIdentifier, ProjectRole role) {

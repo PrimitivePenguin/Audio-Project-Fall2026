@@ -106,4 +106,31 @@ class DashboardManager {
             return false;
         }
     }
+
+    async getCollaborators(id) {
+        const response = await fetch(`/api/projects/${id}/collaborators`, {
+            credentials: 'same-origin'
+        });
+        if (!response.ok) throw new Error('Failed to fetch collaborators');
+        return await response.json();
+    }
+
+    async removeCollaborator(id, userId) {
+        const response = await fetch(`/api/projects/${id}/collaborators/${userId}`, {
+            method: 'DELETE',
+            credentials: 'same-origin'
+        });
+        if (!response.ok) throw new Error('Failed to remove collaborator');
+    }
+
+    async changeCollaboratorRole(id, userId, role) {
+        const response = await fetch(`/api/projects/${id}/collaborators/${userId}`, {
+            method: 'PATCH',
+            credentials: 'same-origin',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ role })
+        });
+        if (!response.ok) throw new Error('Failed to update collaborator role');
+        return await response.json();
+    }
 }

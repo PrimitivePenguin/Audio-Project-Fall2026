@@ -2,8 +2,8 @@
 
 The browser editor uses plain JavaScript, one Web Audio lookahead scheduler, a temporary sine voice, and locally bundled `@tonejs/midi` **2.0.28**. Spring Boot serves the existing `static/index.html`. No frontend framework, CDN, database changes or second transport are involved.
 
-Load classic scripts in this order: `vendor/tonejs-midi-2.0.28.js`, `NoteSequence.js`, `AudioArrangement.js`, `SampleAssetStore.js`, `SequencerEngine.js`, `midi-io.js`, `PianoRollEditor.js`, `TrackOverview.js`, `ArrangementEditor.js`, `sequencer-ui.js`. Vendor source, version, checksum and licenses are under `static/js/vendor/`.
-The effect modules (effects/EffectRegistry.js first, then distortion.js, compressor.js, limiter.js, delay.js, reverb.js) load anywhere before sequencer-ui.js, which constructs the engine. See effects.
+Use the ordered classic-script tags in `static/index.html` as the loader. They load the effect registry and built-in modules before the sequencer engine, then load the editor and instrument dependencies before the feature factories in `js/sequencer/` and the `sequencer-ui.js` coordinator. The page then calls `initializeSequencer()`. Vendor source, version, checksum and licenses are under `static/js/vendor/`.
+
 ## Musical data (version 2)
 
 `new NoteSequence(stepCount = 16, ppq = 480)` creates a musical sequence. PPQ is pulses per quarter note, an integer 1–32767. Pattern length is 1–65536 sixteenth-note steps; the initial 16 steps represent one 4/4 measure. Viewport dimensions never define musical data.
@@ -223,6 +223,12 @@ Note-body movement and multi-selection are described below. There is no drag aut
 ### Audio arrangement
 
 Each lane has a speaker button with an accessible pressed state. Each MIDI and audio lane has its own channel strip (gain, filter, effect inserts, pan, then a mute node) feeding the master strip. Delay and reverb sends rejoin after pan and before the mute node, so muting a lane also silences its effect tails. Mute ramps that lane to zero over 8 ms, including sounding and queued sources. Unmute restores the lane without restarting the transport. Project metadata stores the muted lane IDs. Rack cards and their clips use the same deterministic asset color from the existing palette.
+
+Automation and Sample Rack use separate disclosure headers. Open or close each with
+its header or with Enter when focused. Drag the top handle upward for more room
+or downward for less. With a handle focused, use Up/Down to resize or Home/End to
+reach the current limits. The editor remembers expanded heights and disclosure
+preferences in this browser. These settings stay outside project snapshots.
 
 Open **Tracks** and use the bottom **Sample Rack** dock. Import one or more files and drag an asset block into the timeline. A drop on a MIDI lane creates an audio lane immediately below it, and a drop below the lanes appends an audio lane. Select a clip to inspect its source offset and duration. Drag the body to move it between times or audio lanes. Drag either edge to trim it. Duplicate places a new clip immediately after the original at the next representable tick. Shift-click selects multiple clips. Copy, Cut, Paste, Duplicate, Delete, Undo and Redo work from the arrangement. Paste anchors the earliest clip at the cursor and retains each clip’s lane and relative timing. Cut Mode splits a clip after a downward pointer stroke. The split retains the complete trimmed source range and is one Undo action. Clips may overlap and use a shared decoded asset. Use the Clip selector to reach a clip covered by another clip. The lane grips reorder both types of lanes. Double-click a MIDI lane to open its piano roll.
 
@@ -582,7 +588,7 @@ sh mvnw test
 sh mvnw spring-boot:run
 ```
 
-Open `http://localhost:8080/`. No npm install is required. Tests use the actual bundled MIDI parser/encoder plus fake Web Audio, pointer capture, preparation cancellation and canvas operations. The fake Web Audio must implement the node types the strips create (gain, biquad filter, stereo panner, delay, convolver, dynamics compressor, wave shaper), and the effect registry must be loaded before the engine is constructed. A synthetic 1696-step/22-track file with an empty first track exercises the visibility regression. Other editor tests cover all-note rendering, navigation/pitches, overlap isolation, both resize edges, scroll/DPI offsets, fractional timing, input validation, cancellation, provenance, PPQ conflicts, export and reset/load races. Automated mocks cannot prove real browser rendering, native pointer capture or audible output. No new manual browser/audio verification is implied.
+Open `http://localhost:8080/`. No npm install is required. Tests use the actual bundled MIDI parser/encoder plus fake Web Audio, pointer capture, preparation cancellation and canvas operations. The fake Web Audio must implement the node types the strips create (gain, biquad filter, stereo panner, delay and convolver), and the effect registry must be loaded before the engine is constructed. A synthetic 1696-step/22-track file with an empty first track exercises the visibility regression. Other editor tests cover all-note rendering, navigation/pitches, overlap isolation, both resize edges, scroll/DPI offsets, fractional timing, input validation, cancellation, provenance, PPQ conflicts, export and reset/load races. Automated mocks cannot prove real browser rendering, native pointer capture or audible output. No new manual browser/audio verification is implied.
 
 Manual checks:
 
@@ -680,6 +686,6 @@ Large editor MIDI imports use cancellable `MidiIO.parseAsync()` workers when ava
 
 **Export Audio** renders the entire song once from tick zero in a separate OfflineAudioContext. It uses the tempo map, composition length, note releases, and full lengths of placed clips, including clips that extend beyond the nominal pattern. The live cursor and loop settings do not set export boundaries. The synth shares its oscillator, filter, velocity, and envelope implementation with playback. MIDI channel 10 (zero-based channel 9) remains silent, as it is with the current live synth. Exports use unmuted lanes, current gain settings, and the same master gain. Drum patterns are included when placed as audio clips. If a required asset is missing, relink the original sample in Sample Rack before retrying.
 
-The exporter renders per-lane volume and pan and the master volume only. It does not apply the channel filter, effect modules, the master pan/filter/chain or mix automation, so an export can differ from live playback. Tempo automation is included, because it is compiled into the tempo map.
+The exporter uses the shared live/offline strip builder for lane and master gain, stereo pan, filters, delay and reverb. It schedules the same automation curves, follows the compiled tempo map and lets used effects decay after the final signal. See [mixer effects](effects.md) and [automation](automation.md).
 
 The worker encodes 44.1 kHz stereo as 16-bit PCM WAV or 192 kbps MP3. WAV preserves the exact rendered frame count. MP3 is lossy and may have a short encoder delay or padding. Both encoders clamp PCM peaks without automatic normalization. Rendering uses a single offline context and has a 512 MiB estimated working-set budget covering the offline graph, used source audio, rendered channels, and encoding copies. Actual memory availability varies by browser and device.

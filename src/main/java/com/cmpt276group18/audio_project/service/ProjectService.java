@@ -73,7 +73,13 @@ public class ProjectService {
         if (version == null || !Objects.equals(version, project.getVersion())) {
             throw new ProjectVersionConflictException("Project is stale; reload it before saving");
         }
-        if (name != null) project.setName(name);
+        if (name != null) {
+            String trimmedName = name.trim();
+            if (trimmedName.isEmpty() || trimmedName.length() > 200) {
+                throw new IllegalArgumentException("Enter a project name from 1 to 200 characters");
+            }
+            project.setName(trimmedName);
+        }
         if (projectData != null) project.setProjectData(projectData);
         return projectRepository.save(project);
     }

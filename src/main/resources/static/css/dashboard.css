@@ -59,7 +59,8 @@ body.dashboard-page {
 .dashboard-page .delete-project-form button {
     padding: 8px 12px;
 }
-.dashboard-page .rename-project-form {
+.dashboard-page .rename-project-form,
+.dashboard-page .leave-project-form {
     flex-basis: 100%;
     display: flex;
     align-items: center;
@@ -71,7 +72,9 @@ body.dashboard-page {
     border-radius: 6px;
     background: #f5f8fc;
 }
-.dashboard-page .rename-project-form[hidden] { display: none; }
+.dashboard-page .rename-project-form[hidden],
+.dashboard-page .leave-project-form[hidden] { display: none; }
+.dashboard-page .project-action-feedback { flex-basis: 100%; margin: 0; color: #7d2525; }
 .dashboard-page .rename-project-form label {
     display: flex;
     align-items: center;

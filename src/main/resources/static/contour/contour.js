@@ -127,38 +127,55 @@ function buildAllSegments(field, nLevels, minVal, step) {
 
 // ===================== 4. STITCH THE EDGES TOGETHER INTO A SHAPE =====================
 
+// Neighbor tables
+let neighborIds = new Int32Array(0); // two slots per edgeID
+let neighborCount = new Uint8Array(0); // 0, 1, or 2
+let visited = new Uint8Array(0); // 1 already in a chain
+
 // INPUT:  segs: array of [edgeIdA, edgeIdB] pairs (one level)
 // OUTPUT: chains: array of { ids: edgeId[] (in order), closed: boolean }
 // ACTION: builds a neighbour map, walks open lines from their dead ends
 //         first, then walks the remaining closed loops
 function stitch(segs) {
-    // 1. Build adjacency map: edge ID -> neighbouring edge IDs (at most 2)
-    const adjacency = new Map();
+    // 1. Build neighbor table: edge ID -> neighbouring edge IDs (at most 2) + every other ID seen
+    let maxId = -1;
+    for (const [a, b] of segs) maxId = Math.max(maxId, a, b);
+    if (neighborCount.length <= maxId) {          // grow only when needed
+        neighborIds = new Int32Array(2 * (maxId + 1));
+        neighborCount = new Uint8Array(maxId + 1);
+        visited = new Uint8Array(maxId + 1);
+    }
+    const order = [];                              // = the Map's insertion order
     for (const [a, b] of segs) {
-        if (!adjacency.has(a)) adjacency.set(a, []);
-        if (!adjacency.has(b)) adjacency.set(b, []);
-        adjacency.get(a).push(b);
-        adjacency.get(b).push(a);
+        if (neighborCount[a] === 2 || neighborCount[b] === 2) {
+            for (const id of order) neighborCount[id] = 0;   // leave the tables clean for the next call
+            throw new Error("stitch: an edge has more than two segments");
+        }
+        if (neighborCount[a] === 0) order.push(a);
+        if (neighborCount[b] === 0) order.push(b);
+        neighborIds[2 * a + neighborCount[a]++] = b;
+        neighborIds[2 * b + neighborCount[b]++] = a;
     }
 
 
     // 2. Walk from a starting point until there is no unvisited neighbour
-    const visited = new Set();
-
     function traverse(start) {
         const ids = [start];
         let current = start;
-        visited.add(start);
+        visited[start] = 1;
 
         while (true) {
-            const next = adjacency.get(current).find(n => !visited.has(n));
-            if (next === undefined) break; // no unvisited neighbour left
+            const first = neighborIds[2 * current];
+            const second = neighborIds[2 *  current + 1];
+            const next = !visited[first] ? first : neighborCount[current] === 2 && !visited[second] ? second : -1;
+            // no unvisited neighbor left
+            if (next === -1) break;
             ids.push(next);
-            visited.add(next);
+            visited[next] = 1;
             current = next;
         }
         // Closed if the last point connects back to the first
-        const closed = ids.length > 2 && adjacency.get(current).includes(start);
+        const closed = ids.length > 2 && (neighborIds[2 * current] === start || (neighborCount[current] === 2 && neighborIds[2 * current + 1] === start));
         return { ids, closed };
     }
 
@@ -166,18 +183,24 @@ function stitch(segs) {
 
     // 3a. Open lines first, starting from dead ends (points with one neighbour)
     // Start with nothing as visited, mark those with dead-ends aka adjacent to only one
-    for (const [id, neighbours] of adjacency) {
-        if (neighbours.length === 1 && !visited.has(id)) {
+    for (const id of order) {
+        if (neighborCount[id] === 1 && !visited[id]) {
             chains.push(traverse(id));
         }
     }
 
     // 3b. Everything left over is a closed loop
     // Everything else must be in a closed loop
-    for (const id of adjacency.keys()) {
-        if (!visited.has(id)) {
+    for (const id of order) {
+        if (!visited[id]) {
             chains.push(traverse(id));
         }
+    }
+
+    // 4. Reset entries this call used so that it is ready for next call
+    for (const id of order) {
+        neighborCount[id] = 0;
+        visited[id] = 0;
     }
     return chains;
 }

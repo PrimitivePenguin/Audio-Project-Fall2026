@@ -108,7 +108,7 @@ Findings:
 - In Firefox the browser's paint is now the biggest cost: in the worst case `renderMs` (37 ms) is larger than `drawMs` (21 ms). Faster contour math alone won't fix the frame time there; the SVG paint (path count, `d` size, the mask and clip layers) is the next thing to look at.
 - Render: the whole-song contour dropped the most (−38%), since it has the biggest grid. Bounded canvas barely changed (−5%), because its small region was already quick to stitch.
 
-## 1.3 Faster catmullRom curve (P1-D)
+## 1.3 Faster catmullRom curve
 - Change: `contour.js` `CURVES.catmullRom`
 - catmullRom is the UI default curve (`ui_model.js`), so most users run it.
 - Before, every point was read through `accessor()`: each `x(i)` / `y(i)` called `at(i)`, which wrapped with `%` (closed chains) or clamped with `Math.max` / `Math.min` (open chains) -> 14 reads,  function calls and 12 wraps or clamps per curve segment.

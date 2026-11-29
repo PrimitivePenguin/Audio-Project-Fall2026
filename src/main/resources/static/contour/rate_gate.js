@@ -14,7 +14,7 @@ export {
 const MIN_INTERVAL_MS = 50;
 const MAX_INTERVAL_MS = 100;
 
-function checkInterval(intervalMs) {
+function checkInterval(intervalMs, minMs, maxMs) {
     if (!Number.isFinite(intervalMs)) {
         throw new TypeError(`intervalMs must be a finite number, got ${intervalMs}`);
     }
@@ -24,8 +24,8 @@ function checkInterval(intervalMs) {
     }
 }
 
-function createGate(intervalMs) {
-    checkInterval(intervalMs);
+function createGate(intervalMs, { minMs = MIN_INTERVAL_MS, maxMs = MAX_INTERVAL_MS}) {
+    checkInterval(intervalMs, minMs, maxMs);
 
     return {
         intervalMs,
@@ -72,7 +72,7 @@ function settled(gate, jobId) {
 
 // Named setIntervalMs so it doesn't shadow the global setInterval.
 function setIntervalMs(gate, intervalMs) {
-    checkInterval(intervalMs);
+    checkInterval(intervalMs, gate.minMs, gate.maxMs);
 
     // Preserve lastStartMs and the current job.
     // This operation has no access to the active clock.

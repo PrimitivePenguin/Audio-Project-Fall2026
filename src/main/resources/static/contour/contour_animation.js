@@ -7,6 +7,7 @@ import { createGate, due, started, settled } from "./rate_gate.js"
 const DEFAULT_ID = "background_contour";
 // Time between updates. rate_gate allows 50–100 ms.
 const UPDATE_INTERVAL_MS = 100;
+const TOOLBAR_UPDATE_INTERVAL_MS = 250;
 // The old loop added `increment` to t once per second (1 FPS), so the clock
 // advances by `increment` per second to keep the same motion speed.
 const PHASE_SECONDS_PER_INCREMENT = 1;
@@ -78,7 +79,7 @@ export function startAnimation(field, colors, colorlist, increment, dampening, s
     animations.set(elementId, {
         field, num_color: colors, colorlist, dampening, scale, settings,
         clock: createClock(phase, increment / PHASE_SECONDS_PER_INCREMENT),
-        gate: createGate(UPDATE_INTERVAL_MS),
+        gate: createGate(UPDATE_INTERVAL_MS, { maxMs: 1000}),
         animationID: null, isAnimating: false, stopped: false,
     });
     resumeAnimation(elementId);

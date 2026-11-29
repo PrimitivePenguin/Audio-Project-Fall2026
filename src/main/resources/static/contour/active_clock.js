@@ -36,7 +36,7 @@ function createClock(initialPhase, speed) {
 function phaseAt(clock, nowMs) {
     if (!clock.running) return clock.frozenPhase;
 
-    const elapsedSeconds = (nowMs - clock.anchorMs) / 1000;
+    const elapsedSeconds = Math.max(0,(nowMs - clock.anchorMs)) / 1000;
 
     return clock.phase0 + clock.speed * elapsedSeconds;
 }

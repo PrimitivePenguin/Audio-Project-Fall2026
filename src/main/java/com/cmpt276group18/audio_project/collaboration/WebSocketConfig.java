@@ -25,7 +25,6 @@ import org.springframework.web.socket.config.annotation.WebSocketMessageBrokerCo
 import org.springframework.web.socket.config.annotation.WebSocketTransportRegistration;
 import org.springframework.web.socket.server.support.DefaultHandshakeHandler;
 import org.springframework.web.socket.server.support.HttpSessionHandshakeInterceptor;
-import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 
 import com.cmpt276group18.audio_project.controller.UserManagementController;
 import com.cmpt276group18.audio_project.service.ProjectService;
@@ -33,10 +32,6 @@ import com.cmpt276group18.audio_project.service.ProjectService.ProjectAccessExce
 
 import org.springframework.context.annotation.Bean;
 import org.springframework.web.socket.server.standard.ServletServerContainerFactoryBean;
-
-import com.cmpt276group18.audio_project.controller.UserManagementController;
-
-
 
 @Configuration
 @EnableWebSocketMessageBroker
@@ -127,10 +122,6 @@ public class WebSocketConfig implements WebSocketMessageBrokerConfigurer {
     }
 
     @Bean
-    @ConditionalOnProperty(
-            name = "app.websocket.native-container.enabled",
-            havingValue = "true",
-            matchIfMissing = true)
     public ServletServerContainerFactoryBean createWebSocketContainer() {
         ServletServerContainerFactoryBean container = new ServletServerContainerFactoryBean();
         container.setMaxTextMessageBufferSize(2 * 1024 * 1024);

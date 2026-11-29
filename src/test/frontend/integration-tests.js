@@ -693,26 +693,20 @@ async function databaseHarness(data = savedData(), role = 'EDITOR', saveStatus =
         assert.equal(exported.tracks[0].program, 42);
     });
     for (const count of [0, 1, 5, 25]) {
-        await test(`dashboard renders ${count} local and database projects with every action available`, async () => {
+        await test(`dashboard renders ${count} database projects with owner actions`, async () => {
             const h = createEditorHarness();
-            const projects = Object.fromEntries(Array.from({ length: count }, (_, index) => [String(index), {
-                id: String(index), name: 'Very long project name '.repeat(15) + index,
-                updatedAt: new Date(0).toISOString(), data: h.engine.sequence.toJSON()
-            }]));
-            h.scope.localStorage.setItem('jukebox_dashboard_projects_v1', JSON.stringify(projects));
             h.scope.fetch = async () => ({ ok: true, json: async () => Array.from({ length: count }, (_, index) => ({
                 id: String(index), name: 'Database project '.repeat(15) + index, role: 'OWNER', version: 0
             })) });
-            for (const script of ['DashboardManager.js', 'Dashboard_ui.js', 'project-collaboration-test.js']) {
+            for (const script of ['DashboardManager.js', 'Dashboard_ui.js']) {
                 vm.runInContext(fs.readFileSync(path.join(staticDir, 'js', script), 'utf8'), h.scope);
             }
             h.documentListeners.DOMContentLoaded();
             await new Promise(setImmediate);
             assert.equal(h.elements.projectList.children.length, count || 1);
-            assert.equal(h.elements.databaseProjectList.children.length, count);
             if (count) {
                 assert.ok(h.elements.projectList.children.at(-1).children[1].children.some((button) => button.textContent === 'Download MIDI'));
-                const controls = h.elements.databaseProjectList.children.at(-1).children[1].children;
+                const controls = h.elements.projectList.children.at(-1).children[1].children;
                 assert.ok(controls.some((button) => button.textContent === 'Load in editor'));
                 assert.ok(controls.some((button) => button.textContent === 'Share'));
                 assert.ok(controls.some((button) => button.textContent === 'Delete'));

@@ -209,8 +209,10 @@ public class ProjectController {
 
     @org.springframework.web.bind.annotation.ExceptionHandler({ProjectService.ProjectVersionConflictException.class, OptimisticLockingFailureException.class})
     public ResponseEntity<Map<String, String>> versionConflict(
-            ProjectService.ProjectVersionConflictException exception) {
-        return ResponseEntity.status(HttpStatus.CONFLICT).body(Map.of("error", exception.getMessage()));
+            RuntimeException exception) {
+        String message = exception instanceof ProjectService.ProjectVersionConflictException
+                ? exception.getMessage() : "Project is stale; reload it before saving";
+        return ResponseEntity.status(HttpStatus.CONFLICT).body(Map.of("error", message));
     }
 
     public record ProjectRequest(String name, String projectData, Long version) {}

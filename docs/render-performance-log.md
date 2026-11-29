@@ -8,19 +8,19 @@ Run from the repo root. Close other apps. Use the same power settings (plugged i
 
 Tests: check that perlin_gen.js and contour.js behaves correctly, all tests must pass before changing anything.
   ```
-  node src/test/frontend/contour-marching-perlin-tests.js
+  node src/test/frontend/contour-marching-gen-tests.js
   ```
 Geometry: How long does it take for JS to turn noise fields into contour lines, fixed 1280x720 window with varying levels of resolutions from 8px between points, to 1 pixel. Also prints checksum to make sure the only thing that changes is the way to calculate it
   ```
-  node --expose-gc src/test/frontend/benchmark/contour-geometry-benchmark.cjs
+  node --expose-gc src/test/frontend/contour-geometry-benchmark.cjs
   ```
 - Frame rate: How long does one animation take to update between frames; run in a browser, opening the printed URL, closing DevTools and keeping the tab in front
   ```
-  node src/test/frontend/benchmark/contour-frame-benchmark.cjs
+  node src/test/frontend/contour-frame-benchmark.cjs
   ```
 - Rendering: in Node. In part 1, only the first 5 lines (contour) change.
   ```
-  node --expose-gc src/test/frontend/benchmark/render-benchmark.cjs
+  node --expose-gc src/test/performance/render-benchmark.cjs
   ```
 
 ### Rules
@@ -54,7 +54,7 @@ Geometry: How long does it take for JS to turn noise fields into contour lines, 
 
 ### 0. Baseline
 - Machine: Intel(R) Core(TM) i9-14900HX (2.20 GHz), 16GB RAM, plugged in
-- Browser: Firefox Developer Edition 162.0b3
+- Browser: Firefox Developer Edition 162.0b3 (check: the frame numbers below have decimals, and Firefox gives whole ms, so this run was probably in another browser)
 
 Geometry, 1280x720 view, median ms:
 
@@ -92,18 +92,49 @@ In Part 1, calculations to contour will be optimized.
 
 ### 1.1 Improving integer edge IDs
 - Change: `contour.js` `edgeId()`, its call in `buildAllSegments()`, `edgePoint()`.
-- Checksums unchanged: <yes / no>
+- Checksums unchanged: yes (all 4 match)
 
-| res | stitchMs | buildMs | svgMs | buildMs change |
-|---|---|---|---|---|
-| 8 | | | | |
-| 4 | | | | |
-| 2 | | | | |
-| 1 | | | | |
+Geometry, 1280x720 view, median ms, baseline → 1.1:
+
+| res | stitchMs | buildMs | svgMs |
+|---|---|---|---|
+| 8 | 1.65 → 1.03 (−38%) | 6.06 → 3.97 (−34%) | 12.11 → 9.52 (−21%) |
+| 4 | 9.75 → 5.69 (−42%) | 21.03 → 12.78 (−39%) | 43.19 → 34.43 (−20%) |
+| 2 | 36.11 → 30.45 (−16%) | 86.82 → 54.97 (−37%) | 180.70 → 147.26 (−19%) |
+| 1 | 101.20 → 84.43 (−17%) | 270.82 → 184.17 (−32%) | 532.46 → 438.70 (−18%) |
+
+Frame, 10 levels, median ms per update, baseline → 1.1, VS Code's built-in browser (Chrome 150 / Electron 43):
+
+| view | res | perlinMs | drawMs | renderMs | totalMs | totalP95Ms |
+|---|---|---|---|---|---|---|
+| 1280x200 | 10 | 0.1 → 0.1 | 1.9 → 1.4 (−26%) | 0.4 → 0.4 | 2.4 → 1.8 (−25%) | 3.0 → 2.8 |
+| 1280x200 | 5 | 0.2 → 0.2 | 5.6 → 3.8 (−32%) | 0.7 → 0.7 | 6.7 → 4.7 (−30%) | 9.0 → 5.3 |
+| 1280x720 | 10 | 0.2 → 0.2 | 5.1 → 3.6 (−29%) | 0.6 → 0.7 | 6.0 → 4.6 (−23%) | 7.4 → 7.0 |
+| 1280x720 | 5 | 0.8 → 0.7 | 20.0 → 13.6 (−32%) | 1.9 → 1.8 | 23.3 → 16.5 (−29%) | 36.5 → 28.6 |
+
+Frame, 10 levels, median ms per update, Firefox 162 (timer rounded to 1 ms, so small values are not exact; no Firefox baseline yet):
+
+| view | res | perlinMs | drawMs | renderMs | totalMs | totalP95Ms |
+|---|---|---|---|---|---|---|
+| 1280x200 | 10 | 0 | 3 | 1 | 4 | 5 |
+| 1280x200 | 5 | 1 | 6 | 1 | 8 | 9 |
+| 1280x720 | 10 | 0 | 6 | 2 | 8 | 11 |
+| 1280x720 | 5 | 2 | 23 | 5 | 32 | 41 |
+
+Render (contour lines only):
+
+- Whole song, 1024 steps: 191.52 ms (−29%, was 270.73)
+- Bounded canvas, cold: 8.94 ms (−30%, was 12.81)
+- Bounded svg, cold: 14.33 ms (−25%, was 19.16)
 
 Findings:
 
-- <one line per finding>
+- `buildMs` dropped 32–39% at every res, with the same output (checksums unchanged).
+- `stitchMs` dropped about 40% at res 8 and 4, but only about 16% at res 2 and 1. At large grids the `Map`/`Set` work in `stitch()` is still the biggest step, which step 1.2 targets.
+- `svgMs` dropped less (18–21%), because building the SVG strings takes time this change doesn't touch.
+- Frame, VS Code browser: the worst case (1280x720, res 5) went from 23.3 to 16.5 ms (p95 36.5 → 28.6). This is only a fair comparison if the baseline ran in the same browser (see the note on the baseline).
+- Frame, Firefox: much slower than the VS Code browser (worst case 32 ms, p95 41 ms), mostly in `draw()` and paint. Firefox is the slower browser to aim for.
+- Render: the contour parts dropped 25–30%. The rest (note lanes, MIDI parse) didn't change, as expected.
 
 ### 1.2 Improving typed-array stitch()
 - Change: `contour.js` `stitch()`.
@@ -130,9 +161,11 @@ Frame and render: <paste the results after this part>
 - Change: <file and function>
 - Checksums unchanged: <yes / no>
 
-| res | stitchMs | buildMs | svgMs | buildMs change |
-|---|---|---|---|---|
-| 8 | | | | |
+Geometry, 1280x720 view, median ms, before → after:
+
+| res | stitchMs | buildMs | svgMs |
+|---|---|---|---|
+| 8 | <before> → <after> (<change>%) | | |
 
 Findings:
 

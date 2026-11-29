@@ -28,6 +28,9 @@ const configs = process.argv.some((a) => a.startsWith('--w=') || a.startsWith('-
 const types = { '.js': 'text/javascript', '.html': 'text/html', '.css': 'text/css', '.json': 'application/json' };
 let received = 0;
 const server = http.createServer((req, res) => {
+    // Cross-origin isolation: without it Firefox rounds performance.now() to 1 ms; with it, to about 20 µs
+    res.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
+    res.setHeader('Cross-Origin-Embedder-Policy', 'require-corp');
     const url = new URL(req.url, 'http://localhost');
     if (req.method === 'POST' && url.pathname === '/result') {
         let body = '';

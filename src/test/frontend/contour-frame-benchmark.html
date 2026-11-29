@@ -101,6 +101,8 @@ for (const [n, cfg] of configs.entries()) {
     rows.push(row);
     await post(row);
 }
-await post({ browser: navigator.userAgent, cpuThreads: navigator.hardwareConcurrency, devicePixelRatio });
+// crossOriginIsolated: true means precise timers (Firefox: about 20 µs instead of 1 ms)
+await post({ browser: navigator.userAgent, cpuThreads: navigator.hardwareConcurrency, devicePixelRatio,
+    crossOriginIsolated: self.crossOriginIsolated ?? false });
 out.textContent = 'Done. The results are in the terminal.\n\n' + rows.map((r) => JSON.stringify(r)).join('\n');
 </script>

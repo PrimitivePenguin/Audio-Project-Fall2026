@@ -78,15 +78,15 @@ const CASES = [[], [["c","d"]], [["b","c"]], [["b","d"]],
                [["b","d"]], [["b","c"]], [["c","d"]], []];
 
 // INPUT:  side: "a" | "b" | "c" | "d", i, j: cell indices
-// OUTPUT: edge ID string: "h:i:j" (horizontal edge) or "v:i:j" (vertical edge)
+// OUTPUT: edge ID: 2 * ( i * rows + j), + 1 if vertical edge
 // ACTION: names the grid edge a point sits on, so both cells sharing
 //         that edge produce the same ID
-function edgeId(side, i, j) {
+function edgeId(side, i, j, rows) {
     switch (side) {
-        case "a": return `h:${i}:${j}`;     // top    = horizontal edge at row j
-        case "b": return `v:${i + 1}:${j}`; // right  = vertical edge at column i+1
-        case "c": return `h:${i}:${j + 1}`; // bottom = horizontal edge at row j+1
-        case "d": return `v:${i}:${j}`;     // left   = vertical edge at column i
+        case "a": return 2 * (i * rows + j);           // top    = horizontal edge at row j
+        case "b": return 2 * ((i + 1) * rows + j) + 1; // right  = vertical edge at column i+1
+        case "c": return 2 * (i * rows + j + 1);       // bottom = horizontal edge at row j+1
+        case "d": return 2 * (i * rows + j) + 1;       // left   = vertical edge at column i
     }
 }
 
@@ -116,7 +116,7 @@ function buildAllSegments(field, nLevels, minVal, step) {
             for (let k = kStart; k <= kEnd; k++) {
                 const state = getState(v0, v1, v2, v3, minVal + k * step);
                 for (const [s1, s2] of CASES[state]) {
-                    segsByLevel[k].push([edgeId(s1, i, j), edgeId(s2, i, j)]);
+                    segsByLevel[k].push([edgeId(s1, i, j, rows), edgeId(s2, i, j, rows)]);
                 }
             }
         }
@@ -185,15 +185,18 @@ function stitch(segs) {
 
 // ===================== 5. POINTS =====================
 
-// INPUT:  id: edge ID ("h:i:j" or "v:i:j"), field: 2D array, threshold: number, res: number,
+// INPUT:  id: edge ID, field: 2D array, threshold: number, res: number,
 //         points: "interpolate" | "midpoint"
 // OUTPUT: [x, y] in pixels
 // ACTION: "interpolate" places the point where the value crosses the threshold
 //         along that edge; "midpoint" always uses the middle of the edge
 //         (classic blocky marching squares look)
 function edgePoint(id, field, threshold, res, points = "interpolate") {
-    const [dir, si, sj] = id.split(":");
-    const i = +si, j = +sj;
+    const rows = field[0].length;
+    const dir = id % 2 ? "v" : "h"; // odd = vertical edge
+    const cell = Math.floor(id / 2); // i * rows + j
+    const i = Math.floor(cell/rows), j = cell % rows;
+    
     if (points === "midpoint") {
         return dir === "h" ? [(i + 0.5) * res, j * res] : [i * res, (j + 0.5) * res];
     }

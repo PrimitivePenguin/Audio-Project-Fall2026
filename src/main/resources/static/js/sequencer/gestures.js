@@ -122,6 +122,48 @@ function createGestures(editorState, actions) {
         actions.renderPianoRoll();
     }
 
+    //
+    function handleCanvasContextMenu(event) {
+        event.preventDefault();   //prevents right-click menu
+
+        if (
+            editorState.workspaceMode !== 'piano' ||
+            editorState.databaseProject?.role === 'VIEWER'
+        )
+        {
+            return;
+        }
+
+        const point = canvasPoint(event);          //mouse position
+        const candidates = candidatesAt(point);      //notes at position
+
+        if (!candidates.length) {
+            return;
+        }
+
+        const note = candidates[0];
+        const before = actions.snapshotNotes();
+
+        engine.sequence.removeById(note.id);      //delete note by ID
+
+        selectedIds.delete(note.id);       //deselects note
+
+        editorState.overlapIds = editorState.overlapIds.filter(          //removes note from list of overlapping notes
+            (id) => id !== note.id
+        );
+
+        if (editorState.selectedNoteId === note.id) {                          //selects remaining notes if any
+            editorState.selectedNoteId = [...selectedIds][0] ?? null;
+        }
+
+        actions.recordEdit(before);               //undo history
+        actions.refreshNoteControls();           //updates editor
+        actions.updateCompositionSummary();        //refreshes info on composition
+        actions.renderPianoRoll();                //redraws piano roll
+    }
+
+    // 
+
     function dragThreshold() {
         return editorState.snapMode === 'free' ? Math.min(3, editorState.STEP_WIDTH * engine.sequence.tickToStep(0.5)) : 3;
     }
@@ -574,6 +616,7 @@ function createGestures(editorState, actions) {
 
     function bind() {
         pianoCanvas.onclick = handleCanvasClick;
+        pianoCanvas.oncontextmenu = handleCanvasContextMenu;
         pianoCanvas.ondblclick = (event) => {
             if (editorState.workspaceMode !== 'tracks' || editorState.trackGesture || suppressTrackOpen || canvasPoint(event).x < 24) {
                 return;

@@ -1,0 +1,106 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Contour frame benchmark</title>
+<style>html, body { margin: 0; font: 13px monospace; } .area { position: relative; }</style>
+<pre id="result">Running… keep this tab in front and DevTools closed.</pre>
+<script type="module">
+// Served by contour-frame-benchmark.cjs. One update = what contour_animation.js does each interval:
+// generatePerlin() over the whole field, then draw() into the overlay's base and hi layers.
+// "render" = the time until a setTimeout after the frame runs, i.e. the browser's style/layout/paint.
+function mulberry32(a) {
+    return () => {
+        a = (a + 0x6D2B79F5) | 0;
+        let t = Math.imul(a ^ (a >>> 15), 1 | a);
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+        return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+}
+// perlin_gen.js shuffles with Math.random when it loads: seed it so every run gets the same field
+const realRandom = Math.random;
+Math.random = mulberry32(2026);
+const { setup, generatePerlin } = await import('/static/contour/perlin_gen.js');
+Math.random = realRandom;
+const C = await import('/static/contour/contour.js');
+const { createContourOverlay } = await import('/static/contour/overlay.js');
+
+const out = document.getElementById('result');
+const post = (row) => fetch('/result', { method: 'POST', body: JSON.stringify(row) });
+const nextFrame = () => new Promise((resolve) => requestAnimationFrame(resolve));
+const afterPaint = () => new Promise((resolve) => setTimeout(resolve, 0));
+const median = (xs) => [...xs].sort((a, b) => a - b)[Math.floor(xs.length / 2)];
+const p95 = (xs) => [...xs].sort((a, b) => a - b)[Math.ceil(xs.length * 0.95) - 1];
+const ms = (x) => +x.toFixed(2);
+const NS = 'http://www.w3.org/2000/svg';
+
+async function run(cfg, n) {
+    const area = document.createElement('div');
+    area.className = 'area';
+    area.id = 'bench-area-' + n;
+    area.style.width = cfg.w + 'px';
+    area.style.height = cfg.h + 'px';
+    document.body.appendChild(area);
+    const overlay = createContourOverlay(area);
+    overlay.svg.setAttribute('style', 'position:absolute;left:0;top:0;width:100%;height:100%');
+    const target = { base: overlay.base, hi: overlay.hi };
+    const field = setup(cfg.res, area.id);
+    const colorlist = [[20, 30, 70], [190, 220, 255]];
+    const settings = { curve: cfg.curve, tension: cfg.tension, height: cfg.height };
+    const colors = C.levelColors(cfg.levels, colorlist).colors;
+    const kept = [];
+    let geo = 0;
+    function drawReuse() {             // keep the <path>s and only set d
+        const g0 = performance.now();
+        const strings = C.buildContourStrings(field, cfg.levels, settings);
+        geo = performance.now() - g0;
+        strings.forEach((d, k) => {
+            kept[k] ??= [overlay.base, overlay.hi].map((layer) => {
+                const p = document.createElementNS(NS, 'path');
+                p.setAttribute('stroke', colors[k]);
+                p.setAttribute('fill', 'none');
+                p.setAttribute('stroke-width', 1);
+                layer.appendChild(p);
+                return p;
+            });
+            for (const p of kept[k]) p.setAttribute('d', d);
+        });
+    }
+    const samples = { perlin: [], draw: [], render: [], total: [] };
+    let t = 0;
+    for (let i = 0; i < cfg.warmup + cfg.updates; i++) {
+        await nextFrame();
+        const t0 = performance.now();
+        generatePerlin(field, cfg.scale, cfg.dampening, t, cfg.height);
+        const t1 = performance.now();
+        if (cfg.variant === 'reuse') drawReuse();
+        else C.draw(target, field, cfg.levels, colorlist, settings, colorlist);
+        const t2 = performance.now();
+        await afterPaint();
+        const t3 = performance.now();
+        t = Math.round((t + 0.1) * 10) / 10;   // the same time step as contour_animation.js
+        if (i < cfg.warmup) continue;
+        samples.perlin.push(t1 - t0);
+        samples.draw.push(t2 - t1);
+        samples.render.push(t3 - t2);
+        samples.total.push(t3 - t0);
+    }
+    const paths = overlay.svg.querySelectorAll('path');
+    const dKB = [...paths].reduce((s, p) => s + (p.getAttribute('d')?.length ?? 0), 0) / 1024;
+    const row = { view: `${cfg.w}x${cfg.h}`, res: cfg.res, levels: cfg.levels, variant: cfg.variant,
+        cells: field.length * field[0].length, paths: paths.length, dKB: Math.round(dKB), updates: cfg.updates,
+        perlinMs: ms(median(samples.perlin)), drawMs: ms(median(samples.draw)), renderMs: ms(median(samples.render)),
+        totalMs: ms(median(samples.total)), totalP95Ms: ms(p95(samples.total)) };
+    area.remove();
+    return row;
+}
+
+const configs = await (await fetch('/configs')).json();
+const rows = [];
+for (const [n, cfg] of configs.entries()) {
+    out.textContent = `Running ${n + 1} of ${configs.length}: ${cfg.w}x${cfg.h} res ${cfg.res}…`;
+    const row = await run(cfg, n);
+    rows.push(row);
+    await post(row);
+}
+await post({ browser: navigator.userAgent, cpuThreads: navigator.hardwareConcurrency, devicePixelRatio });
+out.textContent = 'Done. The results are in the terminal.\n\n' + rows.map((r) => JSON.stringify(r)).join('\n');
+</script>

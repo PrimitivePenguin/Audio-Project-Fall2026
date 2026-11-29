@@ -14,8 +14,10 @@ function createEditorHarness(pixelRatio = 1, options = {}) {
     const readyEvents = [];
     const deferredActions = [];
     let engine;
+    let arrangement;
     let activeElement = null;
     let animationCallback = null;
+    let resizeCallback;
     let animationRequests = 0;
     let modalOpen = false;
     const resizeObservers = [];
@@ -44,7 +46,7 @@ function createEditorHarness(pixelRatio = 1, options = {}) {
             if (tagName) this.tagName = tagName.toUpperCase();
             nodes.push(this);
             this.value = '';
-            this.style = {};
+            this.style = { setProperty(name, value) { this[name] = value; } };
             this.children = [];
             this.listeners = {};
             this.listenerCounts = {};
@@ -76,6 +78,14 @@ function createEditorHarness(pixelRatio = 1, options = {}) {
             children.forEach((child) => { child.parentElement = this; });
             this.children.push(...children);
         }
+        after(element) {
+            const parent = this.parentElement;
+            if (!parent) return;
+            element.remove();
+            parent.children.splice(parent.children.indexOf(this) + 1, 0, element);
+            element.parentElement = parent;
+        }
+        get options() { return this.children; }
         remove() {
             if (this.parentElement) {
                 this.parentElement.children = this.parentElement.children.filter((child) => child !== this);
@@ -136,8 +146,19 @@ function createEditorHarness(pixelRatio = 1, options = {}) {
         constructor() {
             this.frequency = { value: 0 };
         }
-        connect(destination) { this.destination = destination; return this; }
-        disconnect() { this.disconnected = true; }
+        connect(destination) {
+            (this.connections ??= new Set()).add(destination);
+            this.destination = destination;
+            return destination;
+        }
+        disconnect(destination) {
+            if (destination) this.connections?.delete(destination);
+            else {
+                this.connections?.clear();
+                this.disconnected = true;
+            }
+            this.destination = [...(this.connections ?? [])].at(-1);
+        }
         start(time, offset, duration) {
             this.startTime = time;
             this.offset = offset;
@@ -166,12 +187,23 @@ function createEditorHarness(pixelRatio = 1, options = {}) {
             return { length, sampleRate, duration: length / sampleRate, numberOfChannels: channels,
                 copyToChannel(data, channel) { pcm[channel].set(data); }, getChannelData(channel) { return pcm[channel]; } };
         }
-        createBiquadFilter() { return new AudioSource(); }
+        createBiquadFilter() {
+            return Object.assign(new AudioSource(), { frequency: this.param(), Q: this.param() });
+        }
+        createDelay() { return Object.assign(new AudioSource(), { delayTime: this.param() }); }
+        createConvolver() { return new AudioSource(); }
+        createWaveShaper() { return new AudioSource(); }
+        createDynamicsCompressor() {
+            const node = new AudioSource();
+            for (const key of ['threshold', 'ratio', 'knee', 'attack', 'release']) node[key] = this.param();
+            return node;
+        }
         param() {
             return {
                 value: 0,
                 setValueAtTime(value) { this.value = value; },
                 linearRampToValueAtTime(value) { this.value = value; },
+                exponentialRampToValueAtTime(value) { this.value = value; },
                 setTargetAtTime(value) { this.value = value; },
                 cancelScheduledValues() {}
             };
@@ -236,17 +268,29 @@ function createEditorHarness(pixelRatio = 1, options = {}) {
             removeItem: (key) => storage.delete(key)
         },
         fetch: options.fetch,
+        URL,
+        clearTimeout,
         window: {
-            location: { pathname: options.pathname ?? '/index.html' },
+            location: { pathname: options.pathname ?? '/index.html', protocol: 'https:', host: 'jukebox.test' },
             AudioContext,
+            StompJs: options.StompJs,
             devicePixelRatio: pixelRatio,
             addEventListener(name, callback) {
-                windowListeners[name] = name === 'resize' ? () => { callback(); animationCallback?.(); } : callback;
+                const previous = windowListeners[name];
+                const handler = (...args) => { previous?.(...args); callback(...args); };
+                windowListeners[name] = handler;
+                if (name === 'resize' && !previous) resizeCallback = () => {
+                    windowListeners.resize();
+                    animationCallback?.();
+                };
             },
             confirm() {
                 confirmCount++;
                 return confirmResult;
             }
+        },
+        Option: class extends Element {
+            constructor(text, value) { super('option'); this.textContent = text; this.value = value; }
         },
         AbortController,
         crypto: require('node:crypto').webcrypto,
@@ -266,6 +310,7 @@ function createEditorHarness(pixelRatio = 1, options = {}) {
         },
         setTimeout(callback, delay) {
             if (delay === 0) deferredActions.push(callback);
+            else return setTimeout(callback, delay);
         },
         requestAnimationFrame(callback) {
             animationRequests++;
@@ -284,11 +329,12 @@ function createEditorHarness(pixelRatio = 1, options = {}) {
         'NoteSequence.js',
         'AudioArrangement.js',
         'SampleAssetStore.js',
-        'SequencerEngine.js',
+        'effects/EffectRegistry.js', 'effects/distortion.js', 'effects/compressor.js', 'effects/limiter.js', 'effects/delay.js', 'effects/reverb.js', 'SequencerEngine.js',
         'midi-io.js',
         'PianoRollEditor.js',
         'TrackOverview.js',
-        'ArrangementEditor.js'
+        'ArrangementEditor.js',
+        'ProjectCollabClient.js'
     ]) {
         vm.runInContext(fs.readFileSync(path.join(directory, file), 'utf8'), scope);
     }
@@ -302,16 +348,26 @@ function createEditorHarness(pixelRatio = 1, options = {}) {
             engine = this;
         }
     };
+    scope.CapturedArrangement = class extends api.ArrangementEditor {
+        constructor(...args) {
+            super(...args);
+            arrangement = this;
+        }
+    };
     for (const script of options.scripts ?? []) {
         vm.runInContext(fs.readFileSync(path.join(directory, script), 'utf8'), scope);
     }
     if (options.registrationScript) {
         vm.runInContext(options.registrationScript, scope);
     }
-    const source = fs
-        .readFileSync(path.join(directory, 'sequencer-ui.js'), 'utf8')
-        .replace('new SequencerEngine()', 'new CapturedEngine()');
-    const initialization = vm.runInContext(source, scope);
+    const page = fs.readFileSync(path.join(directory, '../index.html'), 'utf8');
+    for (const [, script] of page.matchAll(/<script src="\/js\/(sequencer\/[^"]+\.js|sequencer-ui\.js)"><\/script>/g)) {
+        vm.runInContext(fs.readFileSync(path.join(directory, script), 'utf8'), scope, { filename: script });
+    }
+    const initialization = vm.runInContext(`initializeSequencer({
+        engine: new CapturedEngine(),
+        createArrangement: (engine, hooks) => new CapturedArrangement(engine, hooks)
+    })`, scope);
 
     const pointer = (x, y, options = {}) => ({
         clientX: x + 20,
@@ -324,6 +380,7 @@ function createEditorHarness(pixelRatio = 1, options = {}) {
     const harness = {
         ...api,
         engine,
+        arrangement,
         ready: Promise.resolve(initialization),
         scope,
         nodes,
@@ -332,7 +389,9 @@ function createEditorHarness(pixelRatio = 1, options = {}) {
         canvasCalls,
         rollColor: (name) => cssValues.get('--roll-' + name)?.trim(),
         intervals,
-        windowListeners,
+        windowListeners: new Proxy(windowListeners, {
+            get(target, key) { return key === 'resize' ? resizeCallback : target[key]; }
+        }),
         documentListeners,
         pointer,
         animate(timestamp) {

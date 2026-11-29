@@ -1,15 +1,13 @@
 class DashboardManager {
+    async requireOk(response, fallback) {
+        if (response.ok) return response;
+        const body = await response.json().catch(() => null);
+        throw new Error(typeof body?.error === 'string' ? body.error : fallback);
+    }
+
     async getProjects() {
-        try {
-            const response = await fetch('/api/projects', {
-                credentials: 'same-origin'
-            });
-            if (!response.ok) throw new Error('Failed to fetch projects');
-            return await response.json();
-        } catch (error) {
-            console.error('Error fetching projects:', error);
-            return [];
-        }
+        const response = await fetch('/api/projects', { credentials: 'same-origin' });
+        return (await this.requireOk(response, 'Failed to fetch projects')).json();
     }
 
     async getProject(id) {
@@ -17,7 +15,7 @@ class DashboardManager {
             const response = await fetch(`/api/projects/${id}`, {
                 credentials: 'same-origin'
             });
-            if (!response.ok) throw new Error('Failed to fetch project');
+            await this.requireOk(response, 'Failed to fetch project');
             return await response.json();
         } catch (error) {
             console.error('Error fetching project:', error);
@@ -56,8 +54,7 @@ class DashboardManager {
                     version: currentVersion
                 })
             });
-            if (!response.ok) throw new Error('Failed to rename project');
-            return await response.json();
+            await this.requireOk(response, 'Failed to rename project');
         } catch (error) {
             console.error('Error renaming project:', error);
             throw error;
@@ -72,8 +69,7 @@ class DashboardManager {
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ usernameOrEmail, role })
             });
-            if (!response.ok) throw new Error('Failed to share project');
-            return await response.json();
+            await this.requireOk(response, 'Failed to share project');
         } catch (error) {
             console.error('Error sharing project:', error);
             throw error;
@@ -86,7 +82,7 @@ class DashboardManager {
                 method: 'POST',
                 credentials: 'same-origin'
             });
-            if (!response.ok) throw new Error('Failed to leave project');
+            await this.requireOk(response, 'Failed to leave project');
         } catch (error) {
             console.error('Error leaving project:', error);
             throw error;
@@ -94,16 +90,33 @@ class DashboardManager {
     }
 
     async deleteProject(id) {
-        try {
-            const response = await fetch(`/api/projects/${id}`, {
-                method: 'DELETE',
-                credentials: 'same-origin'
-            });
-            if (!response.ok) throw new Error('Failed to delete project');
-            return true;
-        } catch (error) {
-            console.error('Error deleting project:', error);
-            return false;
-        }
+        const response = await fetch(`/api/projects/${id}`, { method: 'DELETE', credentials: 'same-origin' });
+        await this.requireOk(response, 'Failed to delete project');
+    }
+
+    async getCollaborators(id) {
+        const response = await fetch(`/api/projects/${id}/collaborators`, {
+            credentials: 'same-origin'
+        });
+        await this.requireOk(response, 'Failed to fetch collaborators');
+        return await response.json();
+    }
+
+    async removeCollaborator(id, userId) {
+        const response = await fetch(`/api/projects/${id}/collaborators/${userId}`, {
+            method: 'DELETE',
+            credentials: 'same-origin'
+        });
+        await this.requireOk(response, 'Failed to remove collaborator');
+    }
+
+    async changeCollaboratorRole(id, userId, role) {
+        const response = await fetch(`/api/projects/${id}/collaborators/${userId}`, {
+            method: 'PATCH',
+            credentials: 'same-origin',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ role })
+        });
+        await this.requireOk(response, 'Failed to update collaborator role');
     }
 }

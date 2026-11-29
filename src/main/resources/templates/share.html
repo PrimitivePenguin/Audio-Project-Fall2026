@@ -1,0 +1,65 @@
+<!DOCTYPE html>
+<html lang="en" xmlns:th="http://www.thymeleaf.org">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <link rel="icon" href="/favicon.ico?v=2" type="image/x-icon">
+    <title>Share Project - JukeBox</title>
+    <link rel="stylesheet" href="/css/sequencer.css">
+    <link rel="stylesheet" href="/css/dashboard.css">
+    <style>
+        .share-layout { max-width: 760px; margin: 40px auto; padding: 20px; }
+        .share-card { margin-top: 20px; padding: 18px; border-radius: 8px; background: #fff; color: #213047; }
+        .share-card form { display: flex; flex-wrap: wrap; align-items: end; gap: 10px; }
+        .share-card form label { display: grid; gap: 6px; font-weight: 600; }
+        .share-card form input { width: 280px; }
+        .collaborator-list { list-style: none; padding: 0; margin: 12px 0 0; }
+        .collaborator-list li {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 12px;
+            padding: 10px 0;
+            border-top: 1px solid #dbe2ea;
+        }
+        .collaborator-actions { display: flex; gap: 8px; }
+        #shareStatus, #inviteStatus { min-height: 1.2em; }
+        .request-error { color: #7d2525; font-weight: 600; }
+    </style>
+</head>
+<body class="dashboard-page">
+<main class="share-layout" th:attr="data-project-id=${projectId}">
+    <p class="eyebrow">JUKEBOX / PROJECT ACCESS</p>
+    <h1 id="projectTitle">Share Project</h1>
+    <p><a href="/dashboard">Back to dashboard</a></p>
+
+    <section class="share-card" id="inviteSection" hidden>
+        <h2>Invite a collaborator</h2>
+        <form id="inviteForm">
+            <label>
+                Username or email
+                <input id="inviteIdentifier" name="usernameOrEmail" type="text" required autocomplete="off">
+            </label>
+            <label>
+                Role
+                <select id="inviteRole" name="role">
+                    <option value="VIEWER">Viewer</option>
+                    <option value="EDITOR">Editor</option>
+                </select>
+            </label>
+            <button id="inviteButton" type="submit">Send invite</button>
+        </form>
+        <p id="inviteStatus" role="status" aria-atomic="true"></p>
+    </section>
+
+    <section class="share-card">
+        <h2>Current collaborators</h2>
+        <button id="refreshCollaborators" type="button" hidden>Refresh collaborators</button>
+        <p id="shareStatus" role="status" aria-atomic="true" tabindex="-1">Loading collaborators...</p>
+        <ul id="collaboratorList" class="collaborator-list"></ul>
+    </section>
+</main>
+<script src="/js/DashboardManager.js"></script>
+<script src="/js/ShareProject.js"></script>
+</body>
+</html>

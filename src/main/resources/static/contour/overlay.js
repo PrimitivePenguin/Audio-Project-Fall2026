@@ -102,7 +102,7 @@ export function attachSurface(root, { mode = "plain", overlay = null } = {}) {
     r.setAttribute("width", k.width);
     r.setAttribute("height", k.height);
     r.dataset.id = id;
-    if (!opaque) overlay.clip.appendChild(r);
+    overlay.clip.appendChild(r);
   }
 
   const off = onChange((type, id, el) => {

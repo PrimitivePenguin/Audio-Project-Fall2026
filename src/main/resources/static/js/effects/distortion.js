@@ -1,4 +1,4 @@
-JukeBoxEffects.register({
+window.JukeBoxEffects.register({
     id: 'distortion',
     label: 'Distortion',
     kind: 'insert',

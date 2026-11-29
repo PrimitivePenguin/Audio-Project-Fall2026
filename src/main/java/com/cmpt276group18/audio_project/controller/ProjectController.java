@@ -128,7 +128,16 @@ public class ProjectController {
     public ResponseEntity<?> collaborators(@PathVariable UUID projectId, HttpSession session) {
         Integer userId = currentUser(session);
         if (userId == null) return unauthorized();
-        return ResponseEntity.ok(projectService.collaborators(projectId, userId));
+        List<Map<String, Object>> collaborators = projectService.collaborators(projectId, userId).stream()
+                .map(collaborator -> {
+                    Map<String, Object> response = new HashMap<>();
+                    response.put("userId", collaborator.getUserId());
+                    response.put("role", collaborator.getRole());
+                    response.put("displayName", projectService.collaboratorDisplayName(collaborator.getUserId()));
+                    return response;
+                })
+                .toList();
+        return ResponseEntity.ok(collaborators);
     }
 
     @PostMapping("/{projectId}/collaborators")
@@ -200,8 +209,10 @@ public class ProjectController {
 
     @org.springframework.web.bind.annotation.ExceptionHandler({ProjectService.ProjectVersionConflictException.class, OptimisticLockingFailureException.class})
     public ResponseEntity<Map<String, String>> versionConflict(
-            ProjectService.ProjectVersionConflictException exception) {
-        return ResponseEntity.status(HttpStatus.CONFLICT).body(Map.of("error", exception.getMessage()));
+            RuntimeException exception) {
+        String message = exception instanceof ProjectService.ProjectVersionConflictException
+                ? exception.getMessage() : "Project is stale; reload it before saving";
+        return ResponseEntity.status(HttpStatus.CONFLICT).body(Map.of("error", message));
     }
 
     public record ProjectRequest(String name, String projectData, Long version) {}

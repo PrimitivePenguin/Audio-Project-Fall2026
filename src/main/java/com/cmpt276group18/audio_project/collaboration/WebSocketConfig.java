@@ -33,8 +33,6 @@ import com.cmpt276group18.audio_project.service.ProjectService.ProjectAccessExce
 import org.springframework.context.annotation.Bean;
 import org.springframework.web.socket.server.standard.ServletServerContainerFactoryBean;
 
-
-
 @Configuration
 @EnableWebSocketMessageBroker
 public class WebSocketConfig implements WebSocketMessageBrokerConfigurer {

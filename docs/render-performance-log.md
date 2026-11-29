@@ -185,6 +185,34 @@ Findings:
 - In Firefox the browser's paint is now the biggest cost: in the worst case `renderMs` (37 ms) is larger than `drawMs` (21 ms). Faster contour math alone won't fix the frame time there; the SVG paint (path count, `d` size, the mask and clip layers) is the next thing to look at.
 - Render: the whole-song contour dropped the most (−38%), since it has the biggest grid. Bounded canvas barely changed (−5%), because its small region was already quick to stitch.
 
+### 1.3 Faster catmullRom curve (P1-D)
+- Change: `contour.js` `CURVES.catmullRom`
+- catmullRom is the UI default curve (`ui_model.js`), so most users run it.
+- Before, every point was read through `accessor()`: each `x(i)` / `y(i)` called `at(i)`, which wrapped with `%` (closed chains) or clamped with `Math.max` / `Math.min` (open chains) -> 12 reads, 24 function calls and 12 wraps or clamps per curve segment.
+- SOLUTION: the array positions of the 4 points (i−1, i, i+1, i+2) are worked out once per segment with plain comparisons, and the values are read straight from the flat array. Only the first and last segments need wrapping or clamping.
+- Checksums unchanged: yes (all 4 match, 40 tests pass)
+
+Geometry, 1280x720 view, median ms, 1.2 → 1.3:
+
+| res | curvesMs | buildMs | svgMs |
+|---|---|---|---|
+| 8 | 2.13 → 1.23 (−42%) | 3.20 → 1.47 (−54%) | 8.74 → 7.11 (−19%) |
+| 4 | 7.36 → 2.32 (−68%) | 7.94 → 6.04 (−24%) | 30.85 → 26.95 (−13%) |
+| 2 | 13.45 → 3.96 (−71%) | 37.10 → 32.29 (−13%) | 120.06 → 111.04 (−8%) |
+| 1 | 26.93 → 6.93 (−74%) | 118.22 → 99.41 (−16%) | 354.73 → 321.08 (−9%) |
+
+`buildMs` against the baseline: 6.06 → 1.47 (−76%), 21.03 → 6.04 (−71%), 86.82 → 32.29 (−63%), 270.82 → 99.41 (−63%).
+
+Run-to-run variation (5 runs): `curvesMs` 1.23–1.28 at res 8, 2.32–2.48 at res 4, 3.90–4.38 at res 2. The gain is 10 to 20 times larger than that. At res 1, 2 of the 5 runs were slowed down by something else on the machine (every step got slower, including Perlin, which this change doesn't touch: 148 ms instead of 45 ms), so the table uses a clean run.
+
+Findings:
+
+- `curvesMs` dropped 42–74%, the most on big grids, which have the most curve segments.
+- At res 8, the closest to the UI default, the whole build is about twice as fast (3.20 → 1.47 ms).
+- `svgMs` dropped less (8–19%): its curves got faster too, but most of its time is building the SVG strings.
+- `stitch()` is now the biggest step at res 2 and 1 again (17 and 52 ms), followed by segments (6.6 and 35 ms) and points (8.7 and 24 ms). Curves are no longer a big cost at any res.
+- Frame and render: not run for this step. They run once at the end of Phase 1.
+
 ## Entry template
 
 ```markdown

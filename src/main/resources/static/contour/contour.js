@@ -266,18 +266,23 @@ CURVES.linear = function (p, closed, o, pen) {
 
 // ACTION: smooth curve through every point; o.tension 0 = straight, 1 = standard
 CURVES.catmullRom = function (p, closed, o, pen) {
-    const { n, x, y } = accessor(p, closed);
+    const n = p.length / 2;
     if (n < 2) return;
     const k = o.tension ?? 1;
-    pen.M(x(0), y(0));
+    pen.M(p[0], p[1]);
     const segs = closed ? n : n - 1; // closed has one extra segment back to the start
     for (let i = 0; i < segs; i++) {
+        // Array index of points i-1, i, i+1, i+2: wrap for closed chains, clamp for open chains
+        const a = 2 * (i === 0 ? (closed ? n - 1 : 0) : i - 1);
+        const b = 2 * i;
+        const c = 2 * (i + 1 < n ? i + 1 : (closed ? i + 1 - n : n - 1));
+        const d = 2 * (i + 2 < n ? i + 2 : (closed ? i + 2 - n : n - 1));
         pen.C( // Curve using Bezier curve
-            x(i) + (x(i + 1) - x(i - 1)) / 6 * k,     
-            y(i) + (y(i + 1) - y(i - 1)) / 6 * k,
-            x(i + 1) - (x(i + 2) - x(i)) / 6 * k,     
-            y(i + 1) - (y(i + 2) - y(i)) / 6 * k,
-            x(i + 1), y(i + 1)
+            p[b] + (p[c] - p[a]) / 6 * k,
+            p[b + 1] + (p[c + 1] - p[a + 1]) / 6 * k,
+            p[c] - (p[d] - p[b]) / 6 * k,
+            p[c + 1] - (p[d + 1] - p[b + 1]) / 6 * k,
+            p[c], p[c + 1]
         );
     }
     if (closed) pen.Z();

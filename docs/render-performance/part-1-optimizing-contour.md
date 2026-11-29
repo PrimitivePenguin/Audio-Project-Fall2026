@@ -1,99 +1,22 @@
-## Contour performance log
+# Part 1: Optimizing contour
 
-Goal: the full contour animation runs smoothly on a slow laptop. Each entry records one code change and its measured effect.
+[Back to the summary](../render-performance.md)
 
-### How to measure
+Goal: make the contour maths in `contour.js` (field → segments → stitched lines → points → curves) faster, without changing the drawn output.
 
-Run from the repo root. Close other apps. Use the same power settings (plugged in) for every run.
+| Step | Change | buildMs at res 8 | buildMs at res 1 |
+|---|---|---|---|
+| Baseline | | 6.06 | 270.82 |
+| 1.1 | integer edge IDs | 3.97 | 184.17 |
+| 1.2 | typed-array `stitch()` | 3.20 | 118.22 |
+| 1.3 | faster catmullRom curve | 1.47 | 99.41 |
 
-- Tests: check that perlin_gen.js and contour.js behaves correctly, all tests must pass before changing anything.
-  ```
-  node src/test/frontend/contour-marching-gen-tests.js
-  ```
-- Geometry: How long does it take for JS to turn noise fields into contour lines, fixed 1280x720 window with varying levels of resolutions from 8px between points, to 1 pixel. Also prints checksum to make sure the only thing that changes is the way to calculate it
-  ```
-  node --expose-gc src/test/frontend/contour-geometry-benchmark.cjs
-  ```
-- Frame rate: How long does one animation take to update between frames; run in a browser, opening the printed URL, closing DevTools and keeping the tab in front
-  ```
-  node src/test/frontend/contour-frame-benchmark.cjs
-  ```
-- Rendering: in Node. In part 1, only the first 5 lines (contour) change.
-  ```
-  node --expose-gc src/test/performance/render-benchmark.cjs
-  ```
+Result: `buildMs` −76% at res 8 and −63% at res 1, with identical output. In Firefox the frame time barely changed, because the maths is now a small part of each update (see [Part 1 results](#part-1-results-frame-and-render)).
 
-### Rules
-
-- The checksums must not change. A different checksum means the change altered the drawn output.
-- Only one thing is changed each time, with the tests and the geometry benchmark run for each change.
-- Run the frame and render benchmarks after each part.
-- Only compare results from the same machine and browser; otherwise the results can change.
-
-### Definitions
-
-- `buildMs`: time to build the canvas paths for one view (`buildContourPaths`).
-- `svgMs`: the same for SVG path strings (`buildContourStrings`).
-- `stitchMs`: time to join segments into lines (`stitch()`).
-- `perlinMs`: time to fill the noise field (`generatePerlin()`) in one browser update.
-- `drawMs`: time for `draw()` in one browser update.
-- `renderMs`: the browser's own style, layout and paint after `draw()`.
-- `totalMs` / `totalP95Ms`: one animation update in the browser, median / 95th percentile.
-- `res`: grid cell size in px. A smaller value gives more cells and more work.
-
-### Expected checksums (default curve, catmullRom)
-
-| res | levels | checksum |
-|---|---|---|
-| 8 | 12 | `df908d73a945e855` |
-| 4 | 24 | `9400841fbb7088c4` |
-| 2 | 48 | `db4e9efa1f453d05` |
-| 1 | 64 | `4b7e7cd6036891c7` |
-
-## Entries
-
-### 0. Baseline
-- Machine: Intel(R) Core(TM) i9-14900HX (2.20 GHz), 16GB RAM, plugged in
-- Browser: Firefox Developer Edition 162.0b3 (check: the frame numbers below have decimals, and Firefox gives whole ms, so this run was probably in another browser)
-
-Geometry, 1280x720 view, median ms:
-
-| res | levels | stitchMs | buildMs | svgMs |
-|---|---|---|---|---|
-| 8 | 12 | 1.65 | 6.06 | 12.11 |
-| 4 | 24 | 9.75 | 21.03 | 43.19 |
-| 2 | 48 | 36.11 | 86.82 | 180.70 |
-| 1 | 64 | 101.20 | 270.82 | 532.46 |
-
-Frame, 10 levels, median ms per update:
-
-| view | res | perlinMs | drawMs | renderMs | totalMs | totalP95Ms |
-|---|---|---|---|---|---|---|
-| 1280x200 | 10 | 0.1 | 1.9 | 0.4 | 2.4 | 3.0 |
-| 1280x200 | 5 | 0.2 | 5.6 | 0.7 | 6.7 | 9.0 |
-| 1280x720 | 10 | 0.2 | 5.1 | 0.6 | 6.0 | 7.4 |
-| 1280x720 | 5 | 0.8 | 20.0 | 1.9 | 23.3 | 36.5 |
-
-`totalMs` ≈ `perlinMs` + `drawMs` + `renderMs` (`renderMs` = the browser's style, layout and paint). Each column is its own median, so they don't add up exactly.
-
-Render (contour lines only):
-
-- Whole song, 1024 steps: 270.73 ms
-- Bounded canvas, cold: 12.81 ms
-- Bounded svg, cold: 19.16 ms
-
-Findings:
-
-- `draw()` uses most of each update. Perlin noise uses less than 1 ms.
-- Worst case: 1280x720 at res 5. A laptop 4 times slower than this one would need about 90–150 ms per update.
-- Not contour: a 50,000-note MIDI parse takes 5,826 ms (10,000 notes take 120 ms). This is a separate issue for later.
-
-In Part 1, calculations to contour will be optimized.
-
-### 1.1 Improving integer edge IDs
+## 1.1 Improving integer edge IDs
 - Change: `contour.js` `edgeId()`, its call in `buildAllSegments()`, `edgePoint()`.
 - Before edgeId was being created twice due to each cell creating each adjacent edge -> x2
-- Changed edgeId to being a list of arrays instead to prevent it from creating the same edge twice
+- edgeId() now returns an integer instead of a string. This removes number-to-text conversion, string allocation, string hashing in stitch(), and split/parse in edgePoint()
 - Checksums unchanged: yes (all 4 match)
 
 Geometry, 1280x720 view, median ms, baseline → 1.1:
@@ -138,7 +61,7 @@ Findings:
 - Frame, Firefox: much slower than the VS Code browser (worst case 32 ms, p95 41 ms), mostly in `draw()` and paint. Firefox is the slower browser to aim for.
 - Render: the contour parts dropped 25–30%. The rest (note lanes, MIDI parse) didn't change, as expected.
 
-### 1.2 Improving typed-array stitch()
+## 1.2 Improving typed-array stitch()
 - Change: `contour.js` `stitch()`
 - Hash maps were the right tool before, because edge IDs were strings and a Map accepts any key.
 - Every edge ID is now an integer with a known maximum, so the ID can be the array index.
@@ -185,10 +108,10 @@ Findings:
 - In Firefox the browser's paint is now the biggest cost: in the worst case `renderMs` (37 ms) is larger than `drawMs` (21 ms). Faster contour math alone won't fix the frame time there; the SVG paint (path count, `d` size, the mask and clip layers) is the next thing to look at.
 - Render: the whole-song contour dropped the most (−38%), since it has the biggest grid. Bounded canvas barely changed (−5%), because its small region was already quick to stitch.
 
-### 1.3 Faster catmullRom curve (P1-D)
+## 1.3 Faster catmullRom curve (P1-D)
 - Change: `contour.js` `CURVES.catmullRom`
 - catmullRom is the UI default curve (`ui_model.js`), so most users run it.
-- Before, every point was read through `accessor()`: each `x(i)` / `y(i)` called `at(i)`, which wrapped with `%` (closed chains) or clamped with `Math.max` / `Math.min` (open chains) -> 12 reads, 24 function calls and 12 wraps or clamps per curve segment.
+- Before, every point was read through `accessor()`: each `x(i)` / `y(i)` called `at(i)`, which wrapped with `%` (closed chains) or clamped with `Math.max` / `Math.min` (open chains) -> 14 reads,  function calls and 12 wraps or clamps per curve segment.
 - SOLUTION: the array positions of the 4 points (i−1, i, i+1, i+2) are worked out once per segment with plain comparisons, and the values are read straight from the flat array. Only the first and last segments need wrapping or clamping.
 - Checksums unchanged: yes (all 4 match, 40 tests pass)
 
@@ -211,22 +134,32 @@ Findings:
 - At res 8, the closest to the UI default, the whole build is about twice as fast (3.20 → 1.47 ms).
 - `svgMs` dropped less (8–19%): its curves got faster too, but most of its time is building the SVG strings.
 - `stitch()` is now the biggest step at res 2 and 1 again (17 and 52 ms), followed by segments (6.6 and 35 ms) and points (8.7 and 24 ms). Curves are no longer a big cost at any res.
-- Frame and render: not run for this step. They run once at the end of Phase 1.
+- Frame and render: run once at the end of Part 1, see below.
 
-## Entry template
+## Part 1 results: frame and render
 
-```markdown
-### Part.step <short description>
-- Change: <file and function>
-- Checksums unchanged: <yes / no>
+Frame, 10 levels, median ms per update, Firefox 162, cross-origin isolated. 1.2 → 1.3 (end of Part 1):
 
-Geometry, 1280x720 view, median ms, before → after:
+| view | res | perlinMs | drawMs | renderMs | totalMs | totalP95Ms |
+|---|---|---|---|---|---|---|
+| 1280x200 | 10 | 0.20 → 0.20 | 2.22 → 2.02 | 1.32 → 1.28 | 4.18 → 3.82 | 6.70 → 5.28 |
+| 1280x200 | 5 | 0.46 → 0.44 | 5.06 → 4.92 | 8.18 → 8.04 | 13.92 → 13.78 | 16.42 → 15.78 |
+| 1280x720 | 10 | 0.44 → 0.42 | 5.30 → 5.48 | 8.66 → 9.28 | 14.78 → 15.14 | 17.66 → 21.08 |
+| 1280x720 | 5 | 1.80 → 1.78 | 21.44 → 21.70 | 37.30 → 38.78 | 61.76 → 63.00 | 70.12 → 71.18 |
 
-| res | stitchMs | buildMs | svgMs |
-|---|---|---|---|
-| 8 | <before> → <after> (<change>%) | | |
+`drawMs` over all of Part 1, against the isolated Firefox run of 1.1 (the only fair Firefox comparison; there is no isolated Firefox baseline): 2.60 → 2.02 (−22%), 5.92 → 4.92 (−17%), 5.54 → 5.48 (−1%), 23.16 → 21.70 (−6%).
 
-Findings:
+Render (contour lines only), 1.2 → 1.3, 4 runs:
 
-- <one line per finding>
-```
+- Whole song, 1024 steps: 119.46 → 96–116 ms (baseline 270.73: about −60%)
+- Bounded canvas, cold: 8.49 → 8.0–9.0 ms (baseline 12.81: about −33%)
+- Bounded svg, cold: 11.03 → 12.1–13.2 ms (baseline 19.16: about −34%)
+
+Part 1 findings:
+
+- In Node, Part 1 cut `buildMs` by 63–76% and the whole-song contour by about 60%, with the same output (checksums unchanged throughout).
+- In Firefox, the frame time barely changed: 1.3 is within run-to-run variation of 1.2 in every column. The worst case is still about 63 ms per update.
+- The reason: in the browser, the geometry is now a small part of an update. In the worst case `renderMs` (paint, 39 ms) is the biggest cost, and most of `drawMs` (22 ms) is building the SVG `d` strings and `<path>` elements, not the contour maths.
+- Bounded canvas and svg are single cold builds of a small region, so they vary by about 10% between runs. The 1.2 → 1.3 differences there are noise.
+- So faster maths alone won't make the animation smooth in Firefox. Part 2 (clock and rate) is the right next step, and the SVG paint cost is Part 3.
+

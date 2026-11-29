@@ -42,10 +42,10 @@ class SequencerEngine {
     #automation = new Map(); // channelId -> Map(paramKey -> [{ tick, value }])
     #laneBuses = new Map();  // lane trackId (MIDI or audio) -> strip
     #masterStrip = null;
+    #baseTempo = null;
     #modules = [];           // registered effect modules, sorted by order
     #specs = {};             // param key -> spec (core + every module)
-    #owner = new Map();      // effect param key -> module
-    #shared = new Map();     // per-engine resources shared by effect instances
+    static #resources = new WeakMap();
 
     constructor() {
         this.#modules = window.JukeBoxEffects?.all() ?? [];
@@ -54,7 +54,6 @@ class SequencerEngine {
         for (const module of this.#modules) {
             for (const [key, spec] of Object.entries(module.params)) {
                 this.#specs[key] = spec;
-                this.#owner.set(key, module);
             }
         }
         // Audio graph
@@ -405,6 +404,7 @@ class SequencerEngine {
             this.clipSources.clear();
             try {
                 this.#restoreAutomatedParams();
+                this.#notifyTempo();
             } catch (error) {
                 failures.push({error, phase: 'automation-restore'});
             }
@@ -827,6 +827,9 @@ class SequencerEngine {
         if (this.isPlaying || this.startPromise) {
             throw new Error('Stop before importing MIDI.');
         }
+        if (this.hasAutomation(MASTER_ID, 'tempo')) {
+            throw new Error('Clear the Master Tempo lane before importing a MIDI tempo map.');
+        }
         const importId = `import-${this.nextMidiImportId}`;
         const combined = this.sequence.withMidiImport(sequence, importId, this.arrangement.clips.size > 0);
         this.replaceSequence(combined);
@@ -835,6 +838,9 @@ class SequencerEngine {
     }
 
     removeImportedMidi() {
+        if (this.hasAutomation(MASTER_ID, 'tempo')) {
+            throw new Error('Clear the Master Tempo lane before removing imported MIDI.');
+        }
         if (!this.sequence.importInfo) {
             return;
         }
@@ -852,6 +858,7 @@ class SequencerEngine {
         for (const id of [...this.#laneBuses.keys()]) this.#disconnectLane(id);
         this.#mix.clear();
         this.#automation.clear();
+        this.#baseTempo = null;
         this.mutedLanes.clear();
         this.#syncMasterStrip();
         this.replaceSequence(new NoteSequence());
@@ -998,17 +1005,17 @@ class SequencerEngine {
         );
         const visibleTime = fromTick === null ? time : this.playbackAnchorTime;
         this.stepEvents.push({step: stepIndex, time: visibleTime});
-        try {
-            this.#scheduleAutomation(stepIndex, time, fromTick);
-        } catch (error) {
-            this.#reportAudioError(error, {phase: 'automation', fatal: false});
-        }
         this.#schedulePitchedNotes(stepIndex, time, fromTick);
         if (runId !== this.runId) {
             return;
         }
         this.#scheduleAudioClips(stepIndex, time, fromTick);
         if (runId !== this.runId) return;
+        try {
+            this.#scheduleAutomation(stepIndex, time, fromTick);
+        } catch (error) {
+            this.#reportAudioError(error, {phase: 'automation', fatal: false});
+        }
         this.#notifyStepTick(stepIndex, visibleTime);
         if (fromTick === null || fromTick <= this.sequence.stepToTick(stepIndex)) {
             this.#scheduleSampleTracks(stepIndex, time);
@@ -1212,7 +1219,7 @@ class SequencerEngine {
 
     // An effect's params only exist on channels in that module's scopes.
     #allowed(id, key) {
-        const module = this.#owner.get(key);
+        const module = window.JukeBoxEffects.ownerOf(key);
         return !module || module.scopes.includes(id === MASTER_ID ? 'master' : 'channel');
     }
 
@@ -1228,12 +1235,16 @@ class SequencerEngine {
     }
 
     // What effect modules get. They never see the engine itself.
-    #fxEnv() {
+    static #fxEnv(context, bpm) {
+        if (!this.#resources.has(context)) this.#resources.set(context, new Map());
         return {
-            context: this.audioContext,
-            shared: this.#shared,
-            bpm: () => this.bpm,
-            smooth: (param, value) => this.#smooth(param, value),
+            context,
+            shared: this.#resources.get(context),
+            bpm,
+            smooth: (param, value) => {
+                param.cancelScheduledValues(context.currentTime);
+                param.setTargetAtTime(value, context.currentTime, PARAM_SMOOTHING_SEC);
+            },
             set: (param, value) => {
                 param.cancelScheduledValues(0);
                 param.value = value;
@@ -1252,11 +1263,19 @@ class SequencerEngine {
             case 'cutoff': this.#smooth(strip.filter.frequency, mix.cutoff); return;
             case 'resonance': this.#smooth(strip.filter.Q, mix.resonance); return;
         }
-        const module = this.#owner.get(key);
+        const module = window.JukeBoxEffects.ownerOf(key);
         if (!module || !module.scopes.includes(strip.scope)) return;
         const existing = strip.effects.get(module.id);
-        if (existing) existing.apply(mix, this.#fxEnv());
-        else if (module.isActive(mix)) this.#ensureEffect(strip, module, mix);
+        if (existing && module.kind === 'insert' && !module.isActive(mix)
+            && !(this.isPlaying && Object.keys(module.params).some((param) => this.hasAutomation(id, param)))) {
+            strip.effects.delete(module.id);
+            SequencerEngine.#rewireInserts(strip);
+            SequencerEngine.#disposeEffect(existing);
+        } else if (existing) {
+            existing.apply(mix, strip.env, false, key);
+        } else if (module.isActive(mix)) {
+            SequencerEngine.#ensureEffect(strip, module, mix);
+        }
     }
 
     // Works for lanes, sample/drum channels and the master, before or during playback.
@@ -1335,7 +1354,13 @@ class SequencerEngine {
         };
     }
 
-    restoreMix(state) {
+    restoreMix(state, replace = false) {
+        if (replace) {
+            for (const track of this.arrangement.orderedTracks(this.sequence.tracks)) {
+                this.#mix.delete(track.id);
+                this.applyChannelMix(track.id, this.getChannelMix(track.id));
+            }
+        }
         // Master always resets first, so loading a project without a master mix gives defaults.
         this.#mix.delete(MASTER_ID);
         this.#syncMasterStrip();
@@ -1384,7 +1409,12 @@ class SequencerEngine {
 
     // gain -> filter -> [inserts] -> pan -> out, plus send taps off pan. Effects are created lazily.
     #buildStrip(mix, out = this.masterGain, scope = 'channel') {
-        const ctx = this.audioContext;
+        return SequencerEngine.buildStrip(this.audioContext, mix, out, () => this.bpm, scope);
+    }
+
+    static buildStrip(ctx, mix, out, bpm, scope = 'channel') {
+        const env = this.#fxEnv(ctx, typeof bpm === 'function' ? bpm : () => bpm);
+        const modules = window.JukeBoxEffects.all();
         const gain = ctx.createGain();
         const filter = ctx.createBiquadFilter();
         const pan = ctx.createStereoPanner();
@@ -1396,17 +1426,17 @@ class SequencerEngine {
         gain.connect(filter);
         filter.connect(pan);
         pan.connect(out);
-        const strip = { gain, filter, pan, out, scope, effects: new Map() };
-        for (const module of this.#modules) {
-            if (module.scopes.includes(scope) && module.isActive(mix)) this.#ensureEffect(strip, module, mix);
+        const strip = { gain, filter, pan, out, scope, env, modules, effects: new Map(), insertLinks: [[filter, pan]] };
+        for (const module of modules) {
+            if (module.scopes.includes(scope) && module.isActive(mix)) SequencerEngine.#ensureEffect(strip, module, mix);
         }
         return strip;
     }
 
-    #ensureEffect(strip, module, mix) {
+    static #ensureEffect(strip, module, mix) {
         let instance = strip.effects.get(module.id);
         if (instance) return instance;
-        const env = this.#fxEnv();
+        const { env } = strip;
         instance = module.create(env, mix);
         strip.effects.set(module.id, instance);
         if (module.kind === 'send') {
@@ -1419,35 +1449,31 @@ class SequencerEngine {
         return instance;
     }
 
-    // Reconnects filter -> active inserts (in module order) -> pan. Runs when an insert is first created.
-    #rewireInserts(strip) {
-        const inserts = this.#modules
-            .filter((module) => module.kind === 'insert' && strip.effects.has(module.id))
-            .map((module) => strip.effects.get(module.id));
-        try { strip.filter.disconnect(); } catch (_) {}
-        for (const instance of inserts) {
-            try { instance.output.disconnect(); } catch (_) {}
+    // Replace only the connections owned by the host; a module's output can also feed internal nodes.
+    static #rewireInserts(strip) {
+        for (const [from, to] of strip.insertLinks) from.disconnect(to);
+        const chain = strip.modules.filter((module) => module.kind === 'insert')
+            .map((module) => strip.effects.get(module.id)).filter(Boolean);
+        strip.insertLinks = [];
+        let from = strip.filter;
+        for (const instance of chain) {
+            strip.insertLinks.push([from, instance.input]);
+            from = instance.output;
         }
-        let tail = strip.filter;
-        for (const instance of inserts) {
-            tail.connect(instance.input);
-            tail = instance.output;
-        }
-        tail.connect(strip.pan);
+        strip.insertLinks.push([from, strip.pan]);
+        for (const [input, output] of strip.insertLinks) input.connect(output);
+    }
+
+    static #disposeEffect(instance) {
+        instance.dispose?.();
+        for (const node of instance.nodes) node.disconnect();
     }
 
     #disposeStrip(strip) {
         if (!strip) return;
-        for (const instance of strip.effects?.values() ?? []) {
-            try { instance.dispose?.(); } catch (_) {}
-            for (const node of instance.nodes) {
-                try { node.disconnect(); } catch (_) {}
-            }
-        }
-        // Never disconnect strip.out: for lanes it is shared.
-        for (const node of [strip.gain, strip.filter, strip.pan, strip.mute].filter(Boolean)) {
-            try { node.disconnect(); } catch (_) {}
-        }
+        for (const instance of strip.effects.values()) SequencerEngine.#disposeEffect(instance);
+        // The output belongs to the destination or a separate shared strip.
+        for (const node of [strip.gain, strip.filter, strip.pan, strip.mute].filter(Boolean)) node.disconnect();
     }
 
     #disconnectLane(id) {
@@ -1468,11 +1494,11 @@ class SequencerEngine {
     // Tempo-synced effects (delay times) retime themselves.
     #notifyTempo() {
         if (!this.audioContext) return;
-        const env = this.#fxEnv();
         const strips = [...this.tracks].map(([id, track]) => [id, track.strip]).concat([...this.#laneBuses]);
+        if (this.#masterStrip) strips.push([MASTER_ID, this.#masterStrip]);
         for (const [id, strip] of strips) {
             const mix = this.getChannelMix(id);
-            for (const instance of strip?.effects?.values() ?? []) instance.onTempoChange?.(mix, env);
+            for (const instance of strip?.effects?.values() ?? []) instance.onTempoChange?.(mix, strip.env);
         }
     }
 
@@ -1481,7 +1507,7 @@ class SequencerEngine {
     automationParams(id) {
         const list = this.paramCatalog(id).flatMap((group) =>
             group.params.filter((param) => param.automatable).map((param) => ({ ...param, groupLabel: group.label })));
-        if (id === MASTER_ID) list.push({ ...TEMPO_PARAM, groupLabel: 'Master' });
+        if (id === MASTER_ID) list.push({ ...TEMPO_PARAM, def: this.#baseTempo ?? this.bpm, groupLabel: 'Master' });
         return list;
     }
 
@@ -1489,14 +1515,19 @@ class SequencerEngine {
         return key === 'tempo' ? TEMPO_PARAM : this.#specs[key];
     }
 
-    #cleanPoints(spec, points) {
+    #cleanPoints(spec, points, maxTick = Number.MAX_SAFE_INTEGER) {
         if (!Array.isArray(points) || points.length > MAX_AUTOMATION_POINTS) return null;
         const byTick = new Map();
         for (const point of points) {
             if (!Number.isFinite(point?.tick) || !Number.isFinite(point?.value)) continue;
-            byTick.set(Math.max(0, Math.round(point.tick)), Math.min(spec.max, Math.max(spec.min, point.value)));
+            byTick.set(Math.min(maxTick, Math.max(0, Math.round(point.tick))), Math.min(spec.max, Math.max(spec.min, point.value)));
         }
         return [...byTick].sort((a, b) => a[0] - b[0]).map(([tick, value]) => ({ tick, value }));
+    }
+
+    canEditTempoAutomation() {
+        return !this.isPlaying && !this.startPromise &&
+            (this.sequence.tempos.length <= 1 || this.hasAutomation(MASTER_ID, 'tempo'));
     }
 
     // Replaces a lane. An empty list removes it. Returns false if the lane isn't allowed.
@@ -1511,13 +1542,8 @@ class SequencerEngine {
         if (!(id === MASTER_ID || this.#isLane(id)) || (isTempo && id !== MASTER_ID) || !this.#allowed(id, key)) {
             return false;
         }
-        if (isTempo && !restoring) {
-            // The tempo map is read by the scheduler, so only edit it while stopped.
-            if (this.isPlaying || this.startPromise) return false;
-            // An imported tempo map is only replaced if the user already owns a tempo lane.
-            if (this.sequence.tempos.length > 1 && !this.hasAutomation(MASTER_ID, 'tempo')) return false;
-        }
-        const cleaned = this.#cleanPoints(spec, points);
+        if (isTempo && !restoring && !this.canEditTempoAutomation()) return false;
+        const cleaned = this.#cleanPoints(spec, points, isTempo ? Math.floor(this.sequence.stepToTick(65536)) : undefined);
         if (!cleaned) return false;
         if (!cleaned.length) {
             const lanes = this.#automation.get(id);
@@ -1533,6 +1559,7 @@ class SequencerEngine {
             lanes = new Map();
             this.#automation.set(id, lanes);
         }
+        if (isTempo && !restoring && this.#baseTempo === null) this.#baseTempo = this.bpm;
         lanes.set(key, cleaned);
         if (isTempo && !restoring) this.#compileTempo();
         return true;
@@ -1552,7 +1579,7 @@ class SequencerEngine {
 
     automationValueAt(id, key, tick) {
         const points = this.#automation.get(id)?.get(key);
-        return points ? this.#interpolate(points, tick, this.#spec(key)?.log === true) : null;
+        return points ? SequencerEngine.interpolateAutomation(points, tick, this.#spec(key)?.log === true) : null;
     }
 
     snapshotAutomation() {
@@ -1562,18 +1589,25 @@ class SequencerEngine {
                 lanes.push({ channelId, key, points: points.map((point) => ({ ...point })) });
             }
         }
-        return { version: 1, lanes };
+        return { version: 1, lanes, ...(this.#baseTempo === null ? {} : { baseBpm: this.#baseTempo }) };
     }
 
     restoreAutomation(state) {
-        this.#restoreAutomatedParams();
-        this.#automation.clear();
+        const previous = this.#automation;
+        this.#automation = new Map();
+        for (const [id, lanes] of previous) {
+            for (const key of lanes.keys()) this.#restoreAutomatedParam(id, key);
+        }
+        this.#baseTempo = null;
         if (!Array.isArray(state?.lanes)) return;
-        // Tempo lanes are not recompiled here: the saved tempo map already contains the result.
         for (const lane of state.lanes) this.#setLane(lane?.channelId, lane?.key, lane?.points, true);
+        if (this.hasAutomation(MASTER_ID, 'tempo')) {
+            this.#baseTempo = Number.isFinite(state.baseBpm) && state.baseBpm > 0 ? state.baseBpm : this.bpm;
+            this.#compileTempo();
+        }
     }
 
-    #interpolate(points, tick, log) {
+    static interpolateAutomation(points, tick, log) {
         const first = points[0];
         const last = points[points.length - 1];
         if (tick <= first.tick) return first.value;
@@ -1595,24 +1629,26 @@ class SequencerEngine {
         const sequence = this.sequence;
         const points = this.#automation.get(MASTER_ID)?.get('tempo');
         if (!points?.length) {
+            this.bpm = this.#baseTempo ?? this.bpm;
+            this.#baseTempo = null;
             sequence.tempos = [{ ticks: 0, bpm: this.bpm }];
             this.#notifyTempo();
             return;
         }
-        const clamp = (bpm) => Math.min(MAX_BPM, Math.max(MIN_BPM, bpm));
+        const lastStep = Math.ceil(sequence.tickToStep(points.at(-1).tick));
         const firstStep = Math.floor(sequence.tickToStep(points[0].tick));
-        const lastStep = Math.ceil(sequence.tickToStep(points[points.length - 1].tick));
         const stride = Math.max(1, Math.ceil((lastStep - firstStep) / MAX_TEMPO_EVENTS));
-        const tempos = [{ ticks: 0, bpm: clamp(points[0].value) }];
-        for (let step = firstStep + stride; step < lastStep + stride; step += stride) {
-            const ticks = Math.round(sequence.stepToTick(Math.min(step, lastStep)));
-            const bpm = clamp(this.#interpolate(points, ticks, false));
-            const previous = tempos[tempos.length - 1];
-            if (ticks > previous.ticks && Math.abs(bpm - previous.bpm) >= 0.01) {
-                tempos.push({ ticks, bpm: Number(bpm.toFixed(3)) });
-            }
+        const ticks = new Set([0, ...points.map((point) => point.tick)]);
+        for (let step = firstStep + stride; step < lastStep; step += stride) {
+            ticks.add(Math.round(sequence.stepToTick(step)));
+        }
+        const tempos = [];
+        for (const tick of [...ticks].sort((a, b) => a - b)) {
+            const bpm = Number(SequencerEngine.interpolateAutomation(points, tick, false).toFixed(3));
+            if (bpm !== tempos.at(-1)?.bpm) tempos.push({ ticks: tick, bpm });
         }
         sequence.tempos = tempos;
+        this.bpm = tempos[0].bpm;
         this.#notifyTempo();
     }
 
@@ -1622,47 +1658,83 @@ class SequencerEngine {
     }
 
     // The AudioParams behind a mix key, creating the effect if a lane needs it.
-    #automationTargets(strip, id, key) {
+    static #automationTargets(strip, mix, key) {
         switch (key) {
             case 'volume': return [{ param: strip.gain.gain }];
             case 'pan': return [{ param: strip.pan.pan }];
             case 'cutoff': return [{ param: strip.filter.frequency }];
             case 'resonance': return [{ param: strip.filter.Q }];
         }
-        const module = this.#owner.get(key);
+        const module = window.JukeBoxEffects.ownerOf(key);
         if (!module || !module.scopes.includes(strip.scope)) return [];
-        const instance = strip.effects.get(module.id) ?? this.#ensureEffect(strip, module, this.#mixFor(id));
+        const instance = strip.effects.get(module.id) ?? this.#ensureEffect(strip, module, mix);
         return instance.targets(key);
     }
 
-    // Called for every scheduled step: one set + one ramp per automated parameter.
+    // A slope in tick space changes its slope in seconds at tempo boundaries.
+    static scheduleAutomationCurve(strip, mix, key, points, from, to, timeMap, offset = 0) {
+        const targets = this.#automationTargets(strip, mix, key);
+        if (!targets.length) return;
+        const logarithmic = (CORE_PARAMS[key] ?? window.JukeBoxEffects.ownerOf(key)?.params[key])?.log === true;
+        const time = (tick) => Math.max(0, offset + timeMap.secondsAt(tick));
+        let previous = this.interpolateAutomation(points, from, logarithmic);
+        for (const { param, map } of targets) param.setValueAtTime(map ? map(previous) : previous, time(from));
+        const boundaries = new Set([to]);
+        let lo = 0;
+        let hi = points.length;
+        while (lo < hi) {
+            const mid = (lo + hi) >> 1;
+            if (points[mid].tick <= from) lo = mid + 1;
+            else hi = mid;
+        }
+        for (let i = lo; i < points.length && points[i].tick < to; i++) boundaries.add(points[i].tick);
+        for (let i = timeMap.upperBound(from, 'ticks'); i < timeMap.points.length && timeMap.points[i].ticks < to; i++) {
+            boundaries.add(timeMap.points[i].ticks);
+        }
+        for (const tick of [...boundaries].sort((a, b) => a - b)) {
+            const value = this.interpolateAutomation(points, tick, logarithmic);
+            for (const { param, map, exponential = logarithmic } of targets) {
+                const start = map ? map(previous) : previous;
+                const end = map ? map(value) : value;
+                if (start === end) param.setValueAtTime(end, time(tick));
+                else if (exponential && start > 0 && end > 0) param.exponentialRampToValueAtTime(end, time(tick));
+                else param.linearRampToValueAtTime(end, time(tick));
+            }
+            previous = value;
+        }
+    }
+
+    static scheduleEffectTempo(strip, mix, from, to, map, offset = 0) {
+        for (const effect of strip.effects.values()) {
+            effect.scheduleTempo?.(mix, from, to, map, offset);
+        }
+    }
+
     #scheduleAutomation(stepIndex, time, fromTick) {
-        if (!this.#automation.size) return;
         const sequence = this.sequence;
-        const stepStart = sequence.stepToTick(stepIndex);
-        // A partial first step (resume/seek) starts at the chosen tick, not the step boundary.
-        const tick0 = fromTick === null ? stepStart : Math.max(stepStart, fromTick);
-        const tick1 = sequence.stepToTick(stepIndex + 1);
-        const stepOffset = this.stepSeconds(stepIndex);
-        const t0 = time + sequence.ticksToSeconds(tick0) - stepOffset;
-        const t1 = time + this.stepSeconds(stepIndex + 1) - stepOffset;
+        const tempoChanges = sequence.tempos.length > 1;
+        if (!this.#automation.size && !tempoChanges) return;
+        const start = sequence.stepToTick(stepIndex);
+        const from = fromTick === null ? start : Math.max(start, fromTick);
+        const to = sequence.stepToTick(stepIndex + 1);
+        const map = AudioArrangement.timeMap(sequence);
+        const offset = time - map.secondsAt(start);
         for (const [id, lanes] of this.#automation) {
             const strip = this.#stripFor(id);
             if (!strip) continue;
+            const mix = this.#mixFor(id);
             for (const [key, points] of lanes) {
-                if (key === 'tempo') continue; // already in the tempo map
-                const log = this.#specs[key]?.log === true;
-                const v0 = this.#interpolate(points, tick0, log);
-                const v1 = this.#interpolate(points, tick1, log);
-                for (const { param, map } of this.#automationTargets(strip, id, key)) {
-                    const a = map ? map(v0) : v0;
-                    const b = map ? map(v1) : v1;
-                    param.setValueAtTime(a, t0);
-                    if (b !== a && t1 > t0) {
-                        if (log && a > 0 && b > 0) param.exponentialRampToValueAtTime(b, t1);
-                        else param.linearRampToValueAtTime(b, t1);
-                    }
-                }
+                SequencerEngine.scheduleAutomationCurve(strip, mix, key, points, from, to, map, offset);
+            }
+        }
+        if (tempoChanges) {
+            for (const [id, strip] of this.#laneBuses) {
+                SequencerEngine.scheduleEffectTempo(strip, this.getChannelMix(id), from, to, map, offset);
+            }
+            if (this.#masterStrip) SequencerEngine.scheduleEffectTempo(
+                this.#masterStrip, this.getChannelMix(MASTER_ID), from, to, map, offset);
+            for (const [id, track] of this.tracks) {
+                if (track.strip) SequencerEngine.scheduleEffectTempo(track.strip, this.getChannelMix(id), from, to, map, offset);
             }
         }
     }

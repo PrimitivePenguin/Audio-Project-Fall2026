@@ -1,4 +1,4 @@
-// Registers effect modules. See distortion.js for a minimal example.
+// Registers effect modules for the live and offline mixer.
 (() => {
     const KINDS = ['insert', 'send'];
     const SCOPES = ['channel', 'master'];
@@ -39,6 +39,7 @@
 
         const module = Object.freeze({
             id, label, kind, params, isActive,
+            tailSeconds: definition.tailSeconds,
             scopes: [...scopes],
             order: Number.isFinite(definition.order) ? definition.order : 50,
             create(env, mix) {
@@ -48,9 +49,9 @@
                     fail(`'${id}'.create() must return { input, output, nodes, targets }.`);
                 }
                 // Default apply(): push every stored value through targets(). Override for extras.
-                instance.apply ??= (values, environment, immediate = false) => {
+                instance.apply ??= (values, environment, immediate = false, changedKey) => {
                     const put = immediate ? environment.set : environment.smooth;
-                    for (const key of keys) {
+                    for (const key of changedKey ? [changedKey] : keys) {
                         for (const { param, map } of instance.targets(key)) {
                             put(param, map ? map(values[key]) : values[key]);
                         }
@@ -67,6 +68,7 @@
     window.JukeBoxEffects = {
         register,
         get: (id) => modules.get(id),
+        ownerOf: (key) => modules.get(owners.get(key)),
         all: () => [...modules.values()].sort((a, b) => a.order - b.order || a.id.localeCompare(b.id))
     };
 })();

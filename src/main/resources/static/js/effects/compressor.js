@@ -1,4 +1,4 @@
-JukeBoxEffects.register({
+window.JukeBoxEffects.register({
     id: 'compressor',
     label: 'Compressor',
     kind: 'insert',
@@ -12,6 +12,7 @@ JukeBoxEffects.register({
         compMakeup: { label: 'Makeup', min: 0, max: 24, def: 0, step: 0.1, format: 'db', automatable: true }
     },
     isActive: (mix) => mix.compRatio > 1,
+    tailSeconds: (mix, _peak, _bpm, automated) => mix.compRatio > 1 || automated ? 0.02 : 0,
     create({ context }) {
         const compressor = context.createDynamicsCompressor();
         const makeup = context.createGain();
@@ -25,7 +26,7 @@ JukeBoxEffects.register({
                     case 'compRatio': return [{ param: compressor.ratio }];
                     case 'compAttack': return [{ param: compressor.attack }];
                     case 'compRelease': return [{ param: compressor.release }];
-                    case 'compMakeup': return [{ param: makeup.gain, map: (db) => 10 ** (db / 20) }];
+                    case 'compMakeup': return [{ param: makeup.gain, map: (db) => 10 ** (db / 20), exponential: true }];
                     default: return [];
                 }
             }

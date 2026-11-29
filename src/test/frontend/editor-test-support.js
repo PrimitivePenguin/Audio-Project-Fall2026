@@ -146,8 +146,19 @@ function createEditorHarness(pixelRatio = 1, options = {}) {
         constructor() {
             this.frequency = { value: 0 };
         }
-        connect(destination) { this.destination = destination; return this; }
-        disconnect() { this.disconnected = true; }
+        connect(destination) {
+            (this.connections ??= new Set()).add(destination);
+            this.destination = destination;
+            return destination;
+        }
+        disconnect(destination) {
+            if (destination) this.connections?.delete(destination);
+            else {
+                this.connections?.clear();
+                this.disconnected = true;
+            }
+            this.destination = [...(this.connections ?? [])].at(-1);
+        }
         start(time, offset, duration) {
             this.startTime = time;
             this.offset = offset;
@@ -181,6 +192,12 @@ function createEditorHarness(pixelRatio = 1, options = {}) {
         }
         createDelay() { return Object.assign(new AudioSource(), { delayTime: this.param() }); }
         createConvolver() { return new AudioSource(); }
+        createWaveShaper() { return new AudioSource(); }
+        createDynamicsCompressor() {
+            const node = new AudioSource();
+            for (const key of ['threshold', 'ratio', 'knee', 'attack', 'release']) node[key] = this.param();
+            return node;
+        }
         param() {
             return {
                 value: 0,
@@ -312,7 +329,7 @@ function createEditorHarness(pixelRatio = 1, options = {}) {
         'NoteSequence.js',
         'AudioArrangement.js',
         'SampleAssetStore.js',
-        'effects/EffectRegistry.js', 'effects/delay.js', 'effects/reverb.js', 'SequencerEngine.js',
+        'effects/EffectRegistry.js', 'effects/distortion.js', 'effects/compressor.js', 'effects/limiter.js', 'effects/delay.js', 'effects/reverb.js', 'SequencerEngine.js',
         'midi-io.js',
         'PianoRollEditor.js',
         'TrackOverview.js',

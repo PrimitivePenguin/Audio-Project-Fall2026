@@ -1267,7 +1267,7 @@ class SequencerEngine {
         if (!module || !module.scopes.includes(strip.scope)) return;
         const existing = strip.effects.get(module.id);
         if (existing && module.kind === 'insert' && !module.isActive(mix)
-            && !Object.keys(module.params).some((param) => this.hasAutomation(id, param))) {
+            && !(this.isPlaying && Object.keys(module.params).some((param) => this.hasAutomation(id, param)))) {
             strip.effects.delete(module.id);
             SequencerEngine.#rewireInserts(strip);
             SequencerEngine.#disposeEffect(existing);
@@ -1693,11 +1693,11 @@ class SequencerEngine {
         }
         for (const tick of [...boundaries].sort((a, b) => a - b)) {
             const value = this.interpolateAutomation(points, tick, logarithmic);
-            for (const { param, map } of targets) {
+            for (const { param, map, exponential = logarithmic } of targets) {
                 const start = map ? map(previous) : previous;
                 const end = map ? map(value) : value;
                 if (start === end) param.setValueAtTime(end, time(tick));
-                else if (logarithmic && start > 0 && end > 0) param.exponentialRampToValueAtTime(end, time(tick));
+                else if (exponential && start > 0 && end > 0) param.exponentialRampToValueAtTime(end, time(tick));
                 else param.linearRampToValueAtTime(end, time(tick));
             }
             previous = value;

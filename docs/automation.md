@@ -39,11 +39,17 @@ effect with `automatable: true` parameters appears here automatically.
 | `pan` | all | -1 to 1 | linear |
 | `cutoff` | all | 20 to 20000 Hz | log |
 | `resonance` | all | 0 to 15 dB | linear |
+| `distDrive`, `distMix` | all | 0 to 1 | linear |
+| `distTone` | all | 500 to 20000 Hz | log |
+| `compThreshold` | all | -60 to 0 dB | linear |
+| `compRatio` | all | 1 to 20 | linear |
+| `compMakeup` | all | 0 to 24 dB | linear |
+| `limThreshold` | all | -24 to 0 dB | linear |
 | `delaySend`, `reverbSend` | lanes | 0 to 1 | linear |
 | `delayFeedback` | lanes | 0 to 0.9 | linear |
 | `tempo` | master | 40 to 240 BPM | linear |
 
-Filter type and delay time are fixed controls. Delay time follows the tempo map.
+Filter type, delay time, compressor attack and release, and limiter release are fixed controls. Delay time follows the tempo map.
 
 ## Engine API
 

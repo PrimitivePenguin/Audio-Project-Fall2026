@@ -10,7 +10,7 @@ const scope = vm.createContext({ Blob, clearInterval, document: {
 function load(file) {
     vm.runInContext(fs.readFileSync(path.join(root, file), 'utf8'), scope, { filename: file });
 }
-for (const file of ['AudioArrangement.js', 'NoteSequence.js', 'effects/EffectRegistry.js', 'effects/delay.js', 'effects/reverb.js', 'SequencerEngine.js', 'AudioExporter.js',
+for (const file of ['AudioArrangement.js', 'NoteSequence.js', 'effects/EffectRegistry.js', 'effects/distortion.js', 'effects/compressor.js', 'effects/limiter.js', 'effects/delay.js', 'effects/reverb.js', 'SequencerEngine.js', 'AudioExporter.js',
     'instruments/SynthInstrumentManager.js']) load(file);
 const { AudioExporter, SequencerEngine, AudioArrangement } = vm.runInContext(
     '({ AudioExporter, SequencerEngine, AudioArrangement })', scope);
@@ -29,7 +29,17 @@ class OfflineGraph {
     }
     node() {
         return {
-            connect(target) { this.target ??= target; (this.targets ??= []).push(target); return target; },
+            context: this,
+            connect(target) {
+                assert.ok(!target.context || this.context === target.context);
+                this.target ??= target;
+                (this.targets ??= []).push(target);
+                return target;
+            },
+            disconnect(target) {
+                this.targets = target ? this.targets.filter((node) => node !== target) : [];
+                this.target = this.targets[0];
+            },
             start(...args) { this.startArgs = args; },
             stop(time) { this.stopTime = time; }
         };
@@ -54,6 +64,12 @@ class OfflineGraph {
     createDelay() {
         const node = { ...this.node(), delayTime: this.param() };
         this.delays.push(node);
+        return node;
+    }
+    createWaveShaper() { return this.node(); }
+    createDynamicsCompressor() {
+        const node = this.node();
+        for (const key of ['threshold', 'ratio', 'knee', 'attack', 'release']) node[key] = this.param();
         return node;
     }
     createConvolver() {
@@ -187,6 +203,46 @@ async function main() {
     assert.equal(processed.oscillators[0].target.target.target.target.type, 'lowpass');
     assert.equal(engine.audioContext, null);
     console.log('PASS Offline strips share effects, exact tempo/off-grid automation, independent routing and tail budgeting');
+
+    const insertMix = { ...engine.getChannelMix('master'), distDrive: 0.75, distTone: 4200, distMix: 0.25,
+        compThreshold: -28, compRatio: 4, compAttack: 0.035, compRelease: 0.35, compMakeup: 6,
+        limThreshold: -8, limRelease: 0.2 };
+    engine.applyChannelMix('master', insertMix);
+    engine.setAutomation('master', 'distMix', [{ tick: 0, value: 0 }, { tick: 240, value: 1 }]);
+    engine.setAutomation('master', 'limThreshold', [{ tick: 0, value: -8 }, { tick: 240, value: -20 }]);
+    const graphWithInserts = await AudioExporter.render(AudioExporter.snapshot(engine), OfflineGraph);
+    const masterInput = graphWithInserts.gains[0];
+    const [dryPath, wetPreGain] = masterInput.target.target.targets;
+    const shaper = wetPreGain.target;
+    const tone = shaper.target;
+    const postGain = tone.target;
+    const wetPath = postGain.target;
+    const compressor = dryPath.target.target;
+    const makeup = compressor.target;
+    const limiter = makeup.target;
+    assert.equal(wetPath.target, dryPath.target);
+    assert.equal(wetPreGain.gain.value, 1 + 0.75 * 29);
+    assert.ok(postGain.gain.value < 1);
+    assert.equal(shaper.oversample, '4x');
+    assert.equal(tone.frequency.value, 4200);
+    assert.deepEqual(dryPath.gain.envelope.slice(0, 2), [[1, 0], [0, 0.25]]);
+    assert.deepEqual(wetPath.gain.envelope.slice(0, 2), [[0, 0], [1, 0.25]]);
+    assert.equal(compressor.threshold.value, -28);
+    assert.equal(compressor.ratio.value, 4);
+    assert.equal(compressor.attack.value, 0.035);
+    assert.equal(compressor.release.value, 0.35);
+    assert.equal(makeup.gain.value, 10 ** (6 / 20));
+    assert.equal(limiter.threshold.value, -8);
+    assert.equal(limiter.release.value, 0.2);
+    assert.equal(limiter.ratio.value, 20);
+    assert.ok(limiter.target.gain.value < 1);
+    assert.deepEqual(limiter.threshold.envelope.slice(0, 2), [[-8, 0], [-20, 0.25]]);
+    const [dbCompensation, at, ramp] = limiter.target.gain.envelope[1];
+    assert.ok(Math.abs(dbCompensation - 10 ** (-0.6 * (1 - 1 / 20))) < 1e-10);
+    assert.equal(at, 0.25);
+    assert.equal(ramp, 'exponential');
+    assert.equal(limiter.target.target.target, graphWithInserts.destination);
+    console.log('PASS Offline inserts use context-owned nodes, matched dry/wet automation and ordered dynamics');
 
     engine.setLaneMuted(silentLane.id, false);
     assert.throws(() => AudioExporter.snapshot(engine), /Missing Kick\.wav.*relink/i);

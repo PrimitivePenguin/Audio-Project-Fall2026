@@ -103,7 +103,7 @@ test('remote snapshots validate first and restore mute, instruments, master mix 
         tempos: [{ ticks: 0, bpm: 90 }],
         instruments: { version: 1,
             drums: { tracks: [{ id: 'drum-kick', volume: 0.4, pan: -0.5, steps: [true] }] },
-            mixer: { master: { volume: 0.45, pan: -0.25 }, tracks: [{ trackId: 'piano', delaySend: 0.3 }] },
+            mixer: { master: { volume: 0.45, pan: -0.25, limThreshold: -6 }, tracks: [{ trackId: 'piano', delaySend: 0.3, distMix: 0.5 }] },
             automation: { version: 1, baseBpm: 120, lanes: [
                 { channelId: 'master', key: 'tempo', points: [{ tick: 0, value: 90 }] },
                 { channelId: 'master', key: 'pan', points: [{ tick: 0, value: 0.5 }] }
@@ -119,12 +119,19 @@ test('remote snapshots validate first and restore mute, instruments, master mix 
     assert.equal(h.engine.laneGains.get('piano').gain.value, 0);
     assert.equal(h.engine.masterGain.gain.value, 0.45);
     assert.equal(h.engine.getChannelMix('piano').delaySend, 0.3);
+    assert.equal(h.engine.getChannelMix('piano').distMix, 0.5);
+    assert.equal(h.engine.getChannelMix('master').limThreshold, -6);
     assert.equal(h.engine.automationValueAt('master', 'pan', 0), 0.5);
     assert.equal(h.engine.bpm, 90);
     assert.equal(h.elements.bpm.disabled, true);
     assert.ok(output);
     ws.event({ type: 'REST_SYNC', revision: 2, name: 'Stale', snapshot: JSON.stringify(snapshot) });
     assert.equal(h.engine.sequence.name, 'Changed');
+    ws.event({ type: 'REST_SYNC', revision: 4, name: 'Legacy mix', snapshot: JSON.stringify(snapshot) });
+    assert.equal(h.engine.getChannelMix('master').limThreshold, 0);
+    assert.equal(h.engine.getChannelMix('piano').distMix, 0);
+    assert.equal(h.engine.effectActive('master', 'limiter'), false);
+    assert.equal(h.engine.effectActive('piano', 'distortion'), false);
 });
 
 test('a conflicting REST save keeps a reviewable draft and requires confirmation to submit it', async () => {

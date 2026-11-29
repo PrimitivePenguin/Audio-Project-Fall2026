@@ -413,18 +413,40 @@ async function databaseHarness(data = savedData(), role = 'EDITOR', saveStatus =
         const { engine, elements, scope } = h;
         const master = elements.trackMixer.children[0];
         assert.equal(master.getAttribute('aria-label'), 'Master');
-        assert.equal(master.children.filter((node) => node.tagName === 'DETAILS').length, 0);
+        const groups = (row) => row.children.filter((node) => node.tagName === 'DETAILS')
+            .map((section) => section.children[0].textContent);
+        assert.deepEqual(groups(master), ['Distortion', 'Compressor', 'Limiter']);
+        assert.deepEqual(groups(elements.trackMixer.children[1]),
+            ['Distortion', 'Compressor', 'Delay', 'Reverb', 'Limiter']);
         const slider = master.children.find((node) => node.className === 'mix-core').children[0].children[1];
         slider.value = '0.35';
         slider.listeners.input();
         assert.equal(engine.getChannelMix('master').volume, 0.35);
         assert.equal(engine.getChannelMix('lead-stable').volume, 1);
+        const masterLimiter = master.children.find((node) => node.children[0]?.textContent === 'Limiter');
+        const ceiling = masterLimiter.children[1].children[0].children[1];
+        ceiling.value = '-8';
+        ceiling.listeners.input();
+        assert.equal(engine.getChannelMix('master').limThreshold, -8);
+        assert.equal(engine.getChannelMix('lead-stable').limThreshold, 0);
         const channel = scope.document.getElementById('automationChannel');
         const parameter = scope.document.getElementById('automationParameter');
         channel.value = 'master';
         channel.onchange();
         assert.ok(parameter.options.some((option) => option.value === 'tempo'));
         assert.ok(!parameter.options.some((option) => option.value === 'delaySend'));
+        assert.ok(parameter.options.some((option) => option.value === 'limThreshold'));
+        assert.ok(!parameter.options.some((option) => option.value === 'limRelease'));
+        parameter.value = 'distMix';
+        parameter.onchange();
+        const mixPoint = { ...h.pointer(180, 50), button: 0 };
+        elements.automationCanvas.onpointerdown(mixPoint);
+        elements.automationCanvas.onpointerup(mixPoint);
+        assert.equal(engine.getAutomation('master', 'distMix').length, 1);
+        elements.undoNotes.onclick();
+        assert.equal(engine.getAutomation('master', 'distMix').length, 0);
+        elements.redoNotes.onclick();
+        assert.equal(engine.getAutomation('master', 'distMix').length, 1);
         parameter.value = 'tempo';
         parameter.onchange();
         const canvas = elements.automationCanvas;
@@ -445,10 +467,43 @@ async function databaseHarness(data = savedData(), role = 'EDITOR', saveStatus =
         const saved = JSON.parse(JSON.parse(requests.at(-1).body).projectData);
         const { h: reopened } = await databaseHarness(saved);
         assert.equal(reopened.engine.getChannelMix('master').volume, 0.35);
+        assert.equal(reopened.engine.getChannelMix('master').limThreshold, -8);
         assert.equal(JSON.stringify(reopened.engine.snapshotAutomation()), JSON.stringify(engine.snapshotAutomation()));
         assert.equal(reopened.elements.bpm.disabled, true);
         reopened.engine.clearAutomation('master', 'tempo');
         assert.equal(reopened.engine.bpm, baseBpm);
+    });
+
+    await test('live inserts rewire in order and release their nodes when bypassed', async () => {
+        const h = setup();
+        await h.ready;
+        const { engine } = h;
+        const input = engine.laneOutput('piano');
+        const filter = input.destination;
+        const pan = filter.destination;
+        assert.equal(engine.effectActive('piano', 'distortion'), false);
+        assert.equal(engine.effectActive('piano', 'compressor'), false);
+        assert.equal(engine.effectActive('piano', 'limiter'), false);
+        engine.setChannelParam('piano', 'limThreshold', -6);
+        const limiter = filter.destination;
+        engine.setChannelParam('piano', 'compRatio', 3);
+        const compressor = filter.destination;
+        engine.setChannelParam('piano', 'distMix', 0.5);
+        const distortion = filter.destination;
+        assert.deepEqual([...filter.connections], [distortion]);
+        const [dry, drive] = [...distortion.connections];
+        const shaper = drive.destination;
+        assert.equal(dry.destination.destination, compressor);
+        assert.equal(compressor.destination.destination, limiter);
+        assert.equal(limiter.destination.destination, pan);
+        engine.setChannelParam('piano', 'compRatio', 1);
+        assert.equal(dry.destination.destination, limiter);
+        assert.equal(compressor.disconnected, true);
+        engine.setChannelParam('piano', 'distMix', 0);
+        engine.setChannelParam('piano', 'limThreshold', 0);
+        assert.deepEqual([...filter.connections], [pan]);
+        assert.equal(shaper.disconnected, true);
+        assert.equal(limiter.disconnected, true);
     });
 
     await test('audio lane deletion confirms clips, preserves rack assets, and restores order and mix in one Undo', async () => {

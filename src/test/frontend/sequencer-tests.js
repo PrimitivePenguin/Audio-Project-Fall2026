@@ -81,7 +81,7 @@ for (const file of [
     'NoteSequence.js',
     'AudioArrangement.js',
         'SampleAssetStore.js',
-        'effects/EffectRegistry.js', 'effects/delay.js', 'effects/reverb.js', 'SequencerEngine.js',
+        'effects/EffectRegistry.js', 'effects/distortion.js', 'effects/compressor.js', 'effects/limiter.js', 'effects/delay.js', 'effects/reverb.js', 'SequencerEngine.js',
     'midi-io.js',
     'PianoRollEditor.js',
     'TrackOverview.js',
@@ -534,7 +534,9 @@ async function test(name, fn) {
         e.addTrack('kick', {});
         assert.equal(original.gainNode.disconnected, true);
         assert.equal(original.strip.pan.disconnected, true);
-        assert.deepEqual(plain(e.getChannelMix('kick')), { filterType: "lowpass", volume: 0, pan: -1, cutoff: 20000, resonance: 0, delaySend: 0, delayBeats: 0.75, delayFeedback: 0.4, reverbSend: 0 });
+        assert.deepEqual(plain(e.getChannelMix('kick')), { filterType: "lowpass", volume: 0, pan: -1, cutoff: 20000, resonance: 0, delaySend: 0, delayBeats: 0.75, delayFeedback: 0.4, reverbSend: 0,
+            distDrive: 0.4, distTone: 20000, distMix: 0, compThreshold: -18, compRatio: 1,
+            compAttack: 0.01, compRelease: 0.25, compMakeup: 0, limThreshold: 0, limRelease: 0.1 });
     });
 
     await test('MIDI voices use the same gain, pan, and mute chain as audio lanes', async () => {
@@ -560,12 +562,16 @@ async function test(name, fn) {
         assert.equal(mute.gain.value, 0);
         e.setLaneMuted(midiId, false);
         assert.equal(mute.gain.value, 1);
-        assert.deepEqual(plain(e.getChannelMix(midiId)), { filterType: "lowpass", volume: 0.6, pan: 0.25, cutoff: 20000, resonance: 0, delaySend: 0, delayBeats: 0.75, delayFeedback: 0.4, reverbSend: 0 });
+        assert.deepEqual(plain(e.getChannelMix(midiId)), { filterType: "lowpass", volume: 0.6, pan: 0.25, cutoff: 20000, resonance: 0, delaySend: 0, delayBeats: 0.75, delayFeedback: 0.4, reverbSend: 0,
+            distDrive: 0.4, distTone: 20000, distMix: 0, compThreshold: -18, compRatio: 1,
+            compAttack: 0.01, compRelease: 0.25, compMakeup: 0, limThreshold: 0, limRelease: 0.1 });
         e.stop();
         e.newSequence();
         assert.equal(e.laneGains.size, 0);
         assert.equal(output.disconnected, true);
-        assert.deepEqual(plain(e.getChannelMix(midiId)), { filterType: "lowpass", volume: 1, pan: 0, cutoff: 20000, resonance: 0, delaySend: 0, delayBeats: 0.75, delayFeedback: 0.4, reverbSend: 0 });
+        assert.deepEqual(plain(e.getChannelMix(midiId)), { filterType: "lowpass", volume: 1, pan: 0, cutoff: 20000, resonance: 0, delaySend: 0, delayBeats: 0.75, delayFeedback: 0.4, reverbSend: 0,
+            distDrive: 0.4, distTone: 20000, distMix: 0, compThreshold: -18, compRatio: 1,
+            compAttack: 0.01, compRelease: 0.25, compMakeup: 0, limThreshold: 0, limRelease: 0.1 });
     });
 
     console.log(`${passed} tests passed`);

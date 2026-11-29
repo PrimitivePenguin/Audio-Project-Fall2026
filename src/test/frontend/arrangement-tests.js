@@ -632,9 +632,11 @@ const tests = [
         assert.equal(midi.destination.destination.destination.gain.value, 0);
         mute('Mute Audio').onclick();
         assert.equal(audioMute.gain.value, 1);
+        const audioInput = source.destination;
         h.engine.pause();
+        assert.equal(source.disconnected, true);
         await h.engine.play();
-        assert.equal(h.engine.audioContext.sources.at(-1).destination, source.destination);
+        assert.equal(h.engine.audioContext.sources.at(-1).destination, audioInput);
         assert.equal(midiOutputs.at(-1).destination.destination.destination.gain.value, 0);
         h.engine.stop();
         h.paint();

@@ -74,8 +74,16 @@ class AudioExporter {
                     ? Math.max(max, point.value) : max,
                 Math.max(first, SequencerEngine.interpolateAutomation(points, last, false)));
             };
-            return window.JukeBoxEffects.all().reduce((tail, effect) => effect.scopes.includes(scope)
-                ? Math.max(tail, effect.tailSeconds?.(mix, peak, slowestBpm) ?? 0) : tail, 0);
+            let insertTail = 0;
+            let sendTail = 0;
+            for (const effect of window.JukeBoxEffects.all()) {
+                if (!effect.scopes.includes(scope) || !effect.tailSeconds) continue;
+                const automated = Object.keys(effect.params).some((key) => curves.has(key));
+                const seconds = effect.tailSeconds(mix, peak, slowestBpm, automated);
+                if (effect.kind === 'insert') insertTail += seconds;
+                else sendTail = Math.max(sendTail, seconds);
+            }
+            return insertTail + sendTail;
         };
         let firstSignal = Infinity;
         let lastSignal = 0;

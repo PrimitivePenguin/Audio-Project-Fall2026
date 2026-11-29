@@ -5,6 +5,9 @@
 <script src="/js/NoteSequence.js"></script>
 <script src="/js/AudioArrangement.js"></script>
 <script src="/js/effects/EffectRegistry.js"></script>
+<script src="/js/effects/distortion.js"></script>
+<script src="/js/effects/compressor.js"></script>
+<script src="/js/effects/limiter.js"></script>
 <script src="/js/effects/delay.js"></script>
 <script src="/js/effects/reverb.js"></script>
 <script src="/js/SequencerEngine.js"></script>
@@ -26,11 +29,11 @@
         for (let i = start; i < end; i++) sum += data[i] ** 2;
         return Math.sqrt(sum / (end - start));
     };
-    function fixture(frequency, duration = 1) {
+    function fixture(frequency, duration = 1, amplitude = 0.2) {
         const engine = new SequencerEngine();
         const sample = new AudioBuffer({ length: Math.round(rate * duration), sampleRate: rate });
         const data = sample.getChannelData(0);
-        for (let i = 0; i < data.length; i++) data[i] = 0.2 * Math.sin(i * frequency * 2 * Math.PI / rate);
+        for (let i = 0; i < data.length; i++) data[i] = amplitude * Math.sin(i * frequency * 2 * Math.PI / rate);
         const lane = engine.arrangement.addTrack();
         engine.arrangement.assets.set('source', { name: 'test tone', duration, buffer: sample });
         engine.arrangement.createClip('source', lane.id, 0);
@@ -105,6 +108,53 @@
         const tempoEcho = await render(engine);
         check(rms(tempoEcho, 0, 0.505, 0.53) > 0.01 && rms(tempoEcho, 0, 0.25, 0.30) < 0.0001,
             'compiled master tempo controls offline delay');
+        const inserts = fixture(600);
+        const insertDry = await render(inserts.engine);
+        const power = (buffer) => rms(buffer, 0, 0.25, 0.45);
+        const difference = (a, b) => a.some((value, i) => value !== b[i]);
+        inserts.engine.setChannelParam(inserts.lane, 'distMix', 1);
+        inserts.engine.setChannelParam(inserts.lane, 'distDrive', 0);
+        const lowDrive = await render(inserts.engine);
+        inserts.engine.setChannelParam(inserts.lane, 'distDrive', 0.8);
+        const highDrive = await render(inserts.engine);
+        check(Math.abs(power(highDrive) - power(lowDrive)) > 0.005, 'distortion drive changes the wet signal');
+        inserts.engine.setChannelParam(inserts.lane, 'distTone', 500);
+        const darker = await render(inserts.engine);
+        check(power(darker) < power(highDrive) * 0.85, 'distortion tone filters the wet signal');
+        inserts.engine.setChannelParam(inserts.lane, 'distMix', 0);
+        const bypass = await render(inserts.engine);
+        check(!difference(insertDry.getChannelData(0), bypass.getChannelData(0)), 'zero wet mix bypasses distortion');
+        inserts.engine.setAutomation(inserts.lane, 'distMix', [{ tick: 0, value: 0 }, { tick: 480, value: 1 }]);
+        const wetCurve = await render(inserts.engine);
+        check(Math.abs(rms(wetCurve, 0, 0.65, 0.85) - rms(insertDry, 0, 0.65, 0.85)) > 0.005,
+            'offline distortion follows wet mix automation');
+        inserts.engine.clearAutomation(inserts.lane, 'distMix');
+
+        const dynamics = fixture(600, 1, 0.8);
+        const dynamicsDry = await render(dynamics.engine);
+        dynamics.engine.setChannelParam(dynamics.lane, 'compThreshold', -35);
+        dynamics.engine.setChannelParam(dynamics.lane, 'compRatio', 8);
+        const compressed = await render(dynamics.engine);
+        check(power(compressed) < power(dynamicsDry) * 0.8, 'compressor reduces loud signals');
+        dynamics.engine.setAutomation(dynamics.lane, 'compMakeup', [{ tick: 0, value: 0 }, { tick: 480, value: 12 }]);
+        const makeup = await render(dynamics.engine);
+        check(rms(makeup, 0, 0.65, 0.85) > rms(compressed, 0, 0.65, 0.85) * 3, 'compressor makeup automates in export');
+        dynamics.engine.clearAutomation(dynamics.lane, 'compMakeup');
+        dynamics.engine.setChannelParam(dynamics.lane, 'compRatio', 1);
+        dynamics.engine.setChannelParam('master', 'limThreshold', -20);
+        const limited = await render(dynamics.engine);
+        check(power(limited) < power(dynamicsDry) * 0.85, 'master limiter reduces peaks');
+
+        const quiet = fixture(600, 1, 0.02);
+        const quietDry = await render(quiet.engine);
+        quiet.engine.setChannelParam(quiet.lane, 'limThreshold', -20);
+        const quietLimited = await render(quiet.engine);
+        check(Math.abs(power(quietLimited) / power(quietDry) - 1) < 0.03, 'limiter does not boost below-threshold signals');
+        for (const format of ['wav', 'mp3']) {
+            const dryBytes = new Uint8Array(await (await AudioExporter.encode(dynamicsDry, format)).arrayBuffer());
+            const limitedBytes = new Uint8Array(await (await AudioExporter.encode(limited, format)).arrayBuffer());
+            check(difference(dryBytes, limitedBytes), `${format.toUpperCase()} contains the processed signal`);
+        }
         document.title = `PASS ${passed.length} JukeBox PCM checks`;
         result.textContent = passed.join('\n');
     } catch (error) {

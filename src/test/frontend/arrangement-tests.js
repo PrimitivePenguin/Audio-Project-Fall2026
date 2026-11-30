@@ -440,6 +440,67 @@ const tests = [
         history(h);
         assert.equal(h.engine.sequence.tracks[1].id, bass.id);
     }],
+    ['live clip add, lane move, trim and deletion reconcile sources without moving the clock', async () => {
+        const h = createEditorHarness();
+        const { arrangement, asset, lane } = model(h, 1);
+        const other = arrangement.addTrack('Other');
+        const engine = h.engine;
+        await engine.play(0);
+        const anchor = engine.playbackAnchorTime;
+        const run = engine.runId;
+        engine.audioContext.currentTime = anchor + 0.03;
+        const clip = arrangement.createClip(asset.id, lane.id, 0);
+        const changed = new Set([clip.id]);
+        engine.reconcileAudioClips(changed);
+        const first = engine.audioContext.sources.at(-1);
+        closeTo(first.offset, 0.03);
+        engine.audioContext.currentTime += 0.001;
+        arrangement.setClip({ ...clip, trackId: other.id, sourceOffsetSeconds: 0.2, playDurationSeconds: 0.6 });
+        engine.reconcileAudioClips(changed);
+        const moved = engine.audioContext.sources.at(-1);
+        closeTo(first.stopTime, anchor + 0.039);
+        closeTo(moved.offset, 0.231);
+        closeTo(moved.duration, 0.569);
+        assert.equal(moved.destination.destination, engine.laneOutput(other.id));
+        assert.equal([...engine.clipSources.values()].filter((clipSource) => !clipSource.retiring).length, 1);
+        for (let i = 0; i < 4; i++) {
+            arrangement.setClip({ ...clip, startTick: 60 + i, playDurationSeconds: 0.4 });
+            engine.reconcileAudioClips(changed);
+        }
+        const future = engine.audioContext.sources.at(-1);
+        closeTo(future.startTime, anchor + 63 / 960);
+        assert.equal([...engine.clipSources.values()].filter((clipSource) => !clipSource.retiring).length, 1);
+        arrangement.deleteClip(clip.id);
+        engine.reconcileAudioClips(changed);
+        assert.equal(future.stopTime, engine.audioContext.currentTime);
+        assert.equal(engine.isPlaying, true);
+        assert.equal(engine.runId, run);
+        assert.equal(engine.playbackAnchorTime, anchor);
+        engine.stop();
+        assert.equal(engine.clipSources.size, 0);
+    }],
+    ['live clip addition at loop wrap schedules one source per pass', async () => {
+        const h = createEditorHarness();
+        const { arrangement, asset, lane } = model(h, 1);
+        const engine = h.engine;
+        engine.setLoopRange(0, 2);
+        await engine.play(0);
+        const anchor = engine.playbackAnchorTime;
+        engine.audioContext.currentTime = anchor + 0.10;
+        engine.scheduler();
+        engine.audioContext.currentTime = anchor + 0.20;
+        engine.scheduler();
+        const clip = arrangement.createClip(asset.id, lane.id, 0);
+        engine.reconcileAudioClips(new Set([clip.id]));
+        const sources = engine.audioContext.sources.filter((source) => source.buffer === asset.buffer);
+        assert.equal(sources.length, 2);
+        closeTo(sources[0].offset, 0.20);
+        closeTo(sources[0].duration, 0.05);
+        closeTo(sources[1].startTime, anchor + 0.25);
+        closeTo(sources[1].offset, 0);
+        closeTo(sources[1].duration, 0.25);
+        engine.stop();
+    }],
     ['precise onset, inside-clip playback, pause and resume share the engine clock', async () => {
         const h = createEditorHarness();
         const { arrangement, asset, lane } = model(h, 2);
@@ -621,8 +682,8 @@ const tests = [
         const source = h.engine.audioContext.sources.find((item) => item.buffer === asset.buffer);
         const midi = midiOutputs[0];
         const audioMute = h.engine.laneGains.get(lane.id);
-        assert.equal(source.destination.destination.destination.destination, audioMute);
-        assert.notEqual(midi, source.destination);
+        assert.equal(source.destination.destination.destination.destination.destination, audioMute);
+        assert.notEqual(midi, source.destination.destination);
         mute('Mute Audio').onclick();
         assert.equal(mute('Mute Audio').getAttribute('aria-pressed'), 'true');
         assert.equal(audioMute.gain.value, 0);
@@ -632,11 +693,11 @@ const tests = [
         assert.equal(midi.destination.destination.destination.gain.value, 0);
         mute('Mute Audio').onclick();
         assert.equal(audioMute.gain.value, 1);
-        const audioInput = source.destination;
+        const audioInput = source.destination.destination;
         h.engine.pause();
         assert.equal(source.disconnected, true);
         await h.engine.play();
-        assert.equal(h.engine.audioContext.sources.at(-1).destination, audioInput);
+        assert.equal(h.engine.audioContext.sources.at(-1).destination.destination, audioInput);
         assert.equal(midiOutputs.at(-1).destination.destination.destination.gain.value, 0);
         h.engine.stop();
         h.paint();

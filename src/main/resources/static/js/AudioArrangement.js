@@ -225,6 +225,26 @@ class AudioArrangement {
         for (const clip of clips) this.setClip(clip);
     }
 
+    replaceFrom(next) {
+        for (const [id, incoming] of next.assets) {
+            const existing = this.assets.get(id);
+            if (!existing) continue;
+            existing.name = incoming.name;
+            existing.duration = incoming.duration;
+            if (incoming.url && incoming.url !== existing.url) {
+                existing.url = incoming.url;
+                existing.fetchFailed = false;
+            }
+            next.assets.set(id, existing);
+        }
+        this.assets = next.assets;
+        this.tracks = next.tracks;
+        this.clips = next.clips;
+        this.laneOrder = next.laneOrder;
+        this.clipRevision++;
+        this.index = null;
+    }
+
     toJSON() {
         return {
             version: 1, laneOrder: [...this.laneOrder],

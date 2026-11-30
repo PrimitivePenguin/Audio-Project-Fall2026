@@ -1,36 +1,47 @@
 import { buildContourPaths } from "./contour.js";
-import { rasterizeEndpoint, createRegionRasterizer } from "./rasterize_endpoint.js";
-import { ContourRegionCache } from "./region_cache.js";
+import { buildRegionGeometry, MAX_SAMPLES } from "./geometry.js";
+import { renderLayer, imageSize, MAX_BITMAP_PIXELS } from "./rasterize_endpoint.js";
 
-// Builds and draws the piano-roll contour off the main thread.
-// Messages from the page (canvas_overlay.js):
-//   { type: "init", canvas: OffscreenCanvas, maxSamples }
-//   { type: "paint", jobId, view, songSize, args, rects, ratio, baseAlpha }
-// Reply after every paint, even one that drew nothing:
-//   { type: "painted", jobId }   (the page frees its single paint slot only for this jobId)
+// Builds contour regions off the main thread and returns them as images.
+// The page (canvas_overlay.js) keeps the canvas and copies these images every frame.
+//
+// Messages from the page:
+//   { type: "init", maxSamples }
+//   { type: "build", jobId, key, view, songSize, args, ratio }
+// Reply to every build, even one that made nothing:
+//   { type: "built", jobId, key, region: { x, y, width, height } | null, ratio, base, hi }
+//   base / hi are ImageBitmaps in the transfer list (moved, not copied); null when region is.
 
-let canvas = null;
-let cache = null;
-let rasterizer = null;   // cached images per region; null → draw directly every paint
+let maxSamples = MAX_SAMPLES;
+
+const canMakeImages = () => typeof OffscreenCanvas !== "undefined";
+const createCanvas = (width, height) => new OffscreenCanvas(width, height);
+const toBitmap = (layer) => (typeof layer.transferToImageBitmap === "function" ? layer.transferToImageBitmap() : layer);
 
 self.onmessage = ({ data }) => {
     if (data.type === "init") {
-        canvas = data.canvas;
-        cache = new ContourRegionCache(buildContourPaths, 3, { maxSamples: data.maxSamples });
-        rasterizer = typeof OffscreenCanvas !== "undefined" ? createRegionRasterizer() : null;
+        maxSamples = data.maxSamples ?? MAX_SAMPLES;
         return;
     }
-    if (data.type !== "paint") return;
+    if (data.type !== "build") return;
 
+    const { jobId, key, view, songSize, args, ratio } = data;
+    let reply = { type: "built", jobId, key, region: null, ratio, base: null, hi: null };
+    const transfer = [];
     try {
-        if (!canvas) return;   // paint before init: nothing to draw into
-        const { view, songSize, args, rects, ratio, baseAlpha } = data;
-        const region = cache.get(view, songSize, args);   // null → just clears
-        const options = { region, view, args, rects, ratio, baseAlpha };
-        if (rasterizer) rasterizer.paint(canvas, options);
-        else rasterizeEndpoint(canvas, options);
+        if (!canMakeImages()) return;
+        // Plan + noise + contour paths for a region centred on the view.
+        const region = buildRegionGeometry({ ...args, view, songSize, maxSamples }, buildContourPaths);
+        if (!region) return;   // invalid view, outside the song, or over the cell budget
+        const { width, height } = imageSize(region, ratio);
+        if (width * height > MAX_BITMAP_PIXELS) return;   // too big: the page draws directly
+
+        const base = toBitmap(renderLayer(createCanvas, region, ratio, args.offcolorlist, args));
+        const hi = toBitmap(renderLayer(createCanvas, region, ratio, args.colorlist, args));
+        reply = { ...reply, region: { x: region.x, y: region.y, width: region.width, height: region.height }, base, hi };
+        transfer.push(base, hi);
     } finally {
-        // Always answer, so a failed or skipped paint can't block the page's paint slot.
-        self.postMessage({ type: "painted", jobId: data.jobId });
+        // Always answer, so the page's build slot is freed even when nothing was made.
+        self.postMessage(reply, transfer);
     }
 };

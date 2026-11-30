@@ -80,77 +80,110 @@ export function rasterizeEndpoint(canvas, { region, view, args, rects = [], rati
 }
 
 
-// ===================== CACHED IMAGES (worker) =====================
+// ===================== CACHED IMAGES =====================
 
 // Largest cached image (device px). A 1280x720 view at res 10 and ratio 2 is about 7M px;
 // bigger regions (e.g. 4K screens) draw directly with rasterizeEndpoint instead.
-const MAX_BITMAP_PIXELS = 4096 * 4096;
+export const MAX_BITMAP_PIXELS = 4096 * 4096;
 
 // The settings that change how the lines look (not where they are: that's the region).
-function styleKeyOf(args) {
+export function styleKeyOf(args) {
     return JSON.stringify([args.levels, args.offcolorlist, args.colorlist, args.settings?.lineWidth ?? 1]);
+}
+
+// The default image factory: OffscreenCanvas where it exists (workers and modern pages),
+// else a <canvas> element, else none (Node tests): then everything draws directly.
+function defaultCreateCanvas() {
+    if (typeof OffscreenCanvas !== "undefined") return (width, height) => new OffscreenCanvas(width, height);
+    if (typeof document !== "undefined" && typeof document.createElement === "function") {
+        return (width, height) => Object.assign(document.createElement("canvas"), { width, height });
+    }
+    return null;
+}
+
+// Device-pixel size of a region's images.
+export function imageSize(region, ratio) {
+    return { width: Math.ceil(region.width * ratio), height: Math.ceil(region.height * ratio) };
+}
+
+// Strokes every level of a region (with its paths) into one new image, in region coordinates.
+// stops: the colour stops for this layer (offcolorlist for base, colorlist for highlight).
+export function renderLayer(createCanvas, region, ratio, stops, args) {
+    const { width, height } = imageSize(region, ratio);
+    const layer = createCanvas(width, height);
+    const ctx = layer.getContext("2d");
+    ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
+    paintContour(ctx, region.paths, args.levels, stops, stops, { lineWidth: args.settings?.lineWidth ?? 1 });
+    return layer;
+}
+
+// Frees an image's memory now instead of at garbage collection (ImageBitmap.close()).
+function release(image) {
+    if (image && typeof image.close === "function") image.close();
 }
 
 // Same output as rasterizeEndpoint, but the lines are stroked once per region into cached
 // images (one for the base colours, one for the highlight colours), and each paint only
 // copies them into place. Scrolling inside a region then costs a drawImage, not a re-stroke.
 //
-// A cached image is reused only if it is compatible with the request: the same region
-// object (from ContourRegionCache), pixel ratio, style and size. Anything else is rejected
-// and drawn again, so an image made for old settings or another zoom is never shown.
+// The images can be made here (render, or paint for a main-thread region) or come from a
+// worker as ImageBitmaps (adopt). drawImage takes either the same way.
 //
-// options.createCanvas(width, height): makes an image to draw into (default OffscreenCanvas)
-// options.maxPixels: images larger than this fall back to rasterizeEndpoint
+// A cached image is reused only if it is compatible with the request (see paint and the
+// overlay's key): anything else is rejected and replaced, so an image made for old
+// settings or another zoom is never shown. Replaced images are closed.
+//
+// options.createCanvas(width, height): makes an image to draw into (default: see above)
+// options.maxPixels: regions with images larger than this are drawn directly instead
 export function createRegionRasterizer({
-    createCanvas = (width, height) => new OffscreenCanvas(width, height),
+    createCanvas = defaultCreateCanvas(),
     maxPixels = MAX_BITMAP_PIXELS,
 } = {}) {
-    let cached = null;   // { region, ratio, styleKey, width, height, base, hi }
-    let renders = 0;     // images drawn (for tests and benchmarks)
+    // { key, region: { x, y, width, height }, ratio, width, height, base, hi, source }
+    // source: the region object the images were made from (paint's compatibility check)
+    let cached = null;
+    let renders = 0;     // images stroked here (for tests and benchmarks)
     let rejects = 0;     // cached images thrown away as incompatible
 
-    function compatible(image, region, ratio, styleKey, width, height) {
-        return image !== null && image.region === region && image.ratio === ratio &&
-            image.styleKey === styleKey && image.width === width && image.height === height;
+    // Can this region be kept as images at this ratio?
+    function canHold(region, ratio) {
+        if (!createCanvas || !region) return false;
+        const { width, height } = imageSize(region, ratio);
+        return width * height <= maxPixels;
     }
 
-    // Strokes every level of the region into a new image, in region coordinates.
-    function renderLayer(region, ratio, width, height, stops, args) {
-        const layer = createCanvas(width, height);
-        const ctx = layer.getContext("2d");
-        ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
-        paintContour(ctx, region.paths, args.levels, stops, stops, { lineWidth: args.settings?.lineWidth ?? 1 });
+    // Strokes base and (optionally) highlight images for a region that has paths.
+    function render(region, ratio, args, { hi = true } = {}) {
+        const base = renderLayer(createCanvas, region, ratio, args.offcolorlist, args);
         renders++;
-        return layer;
+        let highlight = null;
+        if (hi) { highlight = renderLayer(createCanvas, region, ratio, args.colorlist, args); renders++; }
+        return { base, hi: highlight };
     }
 
-    function paint(canvas, options) {
-        const { region, view, args, rects = [], ratio = 1, baseAlpha = 1 } = options;
-        if (!region) return rasterizeEndpoint(canvas, options);   // only clears
-
-        const width = Math.ceil(region.width * ratio);
-        const height = Math.ceil(region.height * ratio);
-        if (width * height > maxPixels) {
-            cached = null;                                        // too big to keep as an image
-            return rasterizeEndpoint(canvas, options);
+    // Takes images made elsewhere (e.g. the worker's ImageBitmaps) as the cached ones,
+    // closing the images they replace.
+    // entry: { key, region: { x, y, width, height }, ratio, base, hi }
+    function adopt({ key, region, ratio, base, hi = null, source = null }) {
+        const old = cached;
+        const { width, height } = imageSize(region, ratio);
+        cached = { key, region: { x: region.x, y: region.y, width: region.width, height: region.height },
+            ratio, width, height, base, hi, source };
+        if (old) {
+            if (old.base !== base) release(old.base);
+            if (old.hi !== hi) release(old.hi);
         }
+    }
 
-        // Reject an incompatible image; draw the base layer again.
-        const styleKey = styleKeyOf(args);
-        if (!compatible(cached, region, ratio, styleKey, width, height)) {
-            if (cached) rejects++;
-            cached = { region, ratio, styleKey, width, height,
-                base: renderLayer(region, ratio, width, height, args.offcolorlist, args), hi: null };
-        }
+    // Drops (and closes) the cached images.
+    function clear() {
+        if (cached) { release(cached.base); release(cached.hi); }
+        cached = null;
+    }
 
-        const localRects = rects.map((rect) => ({ ...rect, x: rect.x - region.x, y: rect.y - region.y }));
-        const masks = localRects.filter((rect) => !rect.opaque);
-        // The highlight layer is only needed once a note is pressed.
-        if (masks.length && !cached.hi) {
-            cached.hi = renderLayer(region, ratio, width, height, args.colorlist, args);
-        }
-
-        // Size and clear the visible canvas, as rasterizeEndpoint does.
+    // Copies the cached images into the canvas for this view. Returns false (and only
+    // clears) when there is nothing cached. Missing highlight image: masks show base only.
+    function blit(canvas, { view, rects = [], ratio = 1, baseAlpha = 1 }) {
         const ctx = canvas.getContext("2d");
         const canvasWidth = Math.max(1, Math.round(view.width * ratio));
         const canvasHeight = Math.max(1, Math.round(view.height * ratio));
@@ -158,7 +191,12 @@ export function createRegionRasterizer({
         if (canvas.height !== canvasHeight) canvas.height = canvasHeight;
         ctx.setTransform(1, 0, 0, 1, 0, 0);
         ctx.clearRect(0, 0, canvasWidth, canvasHeight);
+        if (!cached) return false;
+        const { region, base, hi } = cached;
         ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
+
+        const localRects = rects.map((rect) => ({ ...rect, x: rect.x - region.x, y: rect.y - region.y }));
+        const masks = localRects.filter((rect) => !rect.opaque);
 
         ctx.save();
         try {
@@ -174,11 +212,11 @@ export function createRegionRasterizer({
 
             // Base colours everywhere (at baseAlpha) ...
             ctx.globalAlpha = baseAlpha;
-            ctx.drawImage(cached.base, 0, 0, region.width, region.height);
+            ctx.drawImage(base, 0, 0, region.width, region.height);
             ctx.globalAlpha = 1;
 
             // ... then, inside pressed notes, the highlight colours instead.
-            if (masks.length) {
+            if (masks.length && hi) {
                 let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
                 ctx.save();
                 ctx.beginPath();
@@ -189,7 +227,7 @@ export function createRegionRasterizer({
                 }
                 ctx.clip();
                 ctx.clearRect(x0, y0, x1 - x0, y1 - y0);
-                ctx.drawImage(cached.hi, 0, 0, region.width, region.height);
+                ctx.drawImage(hi, 0, 0, region.width, region.height);
                 ctx.restore();
             }
 
@@ -200,14 +238,43 @@ export function createRegionRasterizer({
         } finally {
             ctx.restore();
         }
+        return true;
+    }
+
+    // One-call version for a region built on this thread (from ContourRegionCache):
+    // reuses the cached images when they were made from this same region object at this
+    // ratio and style, else rejects them and strokes new ones (highlight only once a note
+    // is pressed). Falls back to rasterizeEndpoint for no region or images over maxPixels.
+    function paint(canvas, options) {
+        const { region, args, rects = [], ratio = 1 } = options;
+        if (!region || !canHold(region, ratio)) {
+            clear();
+            return rasterizeEndpoint(canvas, options);
+        }
+        const key = styleKeyOf(args);
+        const { width, height } = imageSize(region, ratio);
+        const compatible = cached !== null && cached.source === region && cached.ratio === ratio &&
+            cached.key === key && cached.width === width && cached.height === height;
+        if (!compatible) {
+            if (cached) rejects++;
+            const { base } = render(region, ratio, args, { hi: false });
+            adopt({ key, region, ratio, base, hi: null, source: region });
+        }
+        if (!cached.hi && rects.some((rect) => !rect.opaque)) {
+            cached.hi = renderLayer(createCanvas, region, ratio, args.colorlist, args);
+            renders++;
+        }
+        blit(canvas, options);
         return canvas;
     }
 
     return {
-        paint,
+        paint, render, adopt, blit, clear, canHold,
+        // The cached entry (read-only use): { key, region, ratio, width, height, base, hi }
+        get entry() { return cached; },
         get renders() { return renders; },
         get rejects() { return rejects; },
-        // Drops the cached images (e.g. to free memory).
-        clear() { cached = null; },
+        // Counts an image the caller threw away as incompatible (e.g. a stale worker reply).
+        countReject() { rejects++; },
     };
 }

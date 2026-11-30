@@ -143,137 +143,195 @@ class Svg {
         assert.ok(calls.some((call) => call[0] === 'clearRect'));
         assert.ok(!calls.some((call) => call[0] === 'stroke'));
     });
-    // Fake Worker + canvas for the page side of the worker path. `frame()` runs the pending
-    // requestAnimationFrame callbacks; `reply(jobId)` plays the worker's "painted" answer.
+    // Page side of the worker path. The page keeps its canvas and copies region images;
+    // the fake Worker records "build" requests, and `reply(build)` plays the worker's
+    // "built" answer with a region planned like the real one and two fake ImageBitmaps.
     const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+    // Fake OffscreenCanvas / ImageBitmap: records draw calls and whether close() was called.
+    class FakeImage {
+        constructor(width, height) { this.width = width; this.height = height; this.calls = []; this.closed = false; }
+        getContext() { return recordingContext(this.calls); }
+        transferToImageBitmap() { return new FakeImage(this.width, this.height); }
+        close() { this.closed = true; }
+    }
     async function workerContour(options = {}) {
         const frames = []; const posted = [];
         global.window = { devicePixelRatio: 2 };
         global.requestAnimationFrame = (callback) => { frames.push(callback); return frames.length; };
+        global.OffscreenCanvas = FakeImage;
         let instance = null;
         global.Worker = class {
             constructor(url, workerOptions) { this.url = String(url); this.options = workerOptions; instance = this; }
             postMessage(message, transfer) { posted.push({ message, transfer }); }
             terminate() { this.terminated = true; }
         };
-        const offscreen = { offscreen: true };
-        const canvas = { transferControlToOffscreen: () => offscreen,
-            getContext() { throw new Error('the page must not draw after transferring the canvas'); } };
+        const calls = [];
+        const canvas = { width: 0, height: 0, getContext: () => recordingContext(calls) };
         const { createCanvasContour } = await load('canvas_overlay.js');
+        const { planRegion } = await load('geometry.js');
         const renderer = createCanvasContour(canvas, options);
         delete global.Worker;   // only the constructor above needed it
-        const paints = () => posted.filter(({ message }) => message.type === 'paint').map(({ message }) => message);
+        const song = { width: 90000, height: 3000 };
+        const builds = () => posted.filter(({ message }) => message.type === 'build').map(({ message }) => message);
         const frame = () => { while (frames.length) frames.shift()(); };
-        const reply = (jobId) => instance.onmessage({ data: { type: 'painted', jobId } });
-        const view = (offsetX) => renderer.setView({ width: 900, height: 600, offsetX, offsetY: 6, songSize: { width: 90000, height: 900 } });
-        return { renderer, posted, paints, frame, reply, view, worker: () => instance, offscreen };
+        const reply = (build, overrides = {}) => {
+            const plan = planRegion(build.view, build.songSize, build.args.res);
+            const data = { type: 'built', jobId: build.jobId, key: build.key, ratio: build.ratio,
+                region: plan && { x: plan.x, y: plan.y, width: plan.width, height: plan.height },
+                base: new FakeImage(1, 1), hi: new FakeImage(1, 1), ...overrides };
+            instance.onmessage({ data });
+            return data;
+        };
+        const view = (offsetX, offsetY = 1000) => renderer.setView({ width: 900, height: 600, offsetX, offsetY, songSize: song });
+        const drewImage = (image) => calls.some((call) => call[0] === 'drawImage' && call[1] === image);
+        const done = () => { renderer.destroy(); delete global.OffscreenCanvas; };
+        return { renderer, posted, builds, frame, reply, view, calls, canvas, drewImage, worker: () => instance, done };
     }
-    await test('canvas contour with a worker: init transfers the canvas, paint sends plain state once per frame', async () => {
-        const w = await workerContour({ baseAlpha: 0.1, maxSamples: 123 });
-        assert.equal(w.posted.length, 1);
-        assert.deepEqual(w.posted[0].message, { type: 'init', canvas: w.offscreen, maxSamples: 123 });
-        assert.deepEqual(w.posted[0].transfer, [w.offscreen]);
-        w.renderer.build('pianoSpacer', args);
-        w.view(5);
-        w.renderer.setRects([{ x: 100, y: 50, width: 30, height: 22 }]);
-        w.frame();
-        assert.equal(w.paints().length, 1);
-        const paint = w.paints()[0];
-        assert.equal(paint.ratio, 2); assert.equal(paint.baseAlpha, 0.1);
-        assert.equal(typeof paint.jobId, 'number');
-        assert.deepEqual(paint.songSize, { width: 90000, height: 900 });
-        assert.doesNotThrow(() => structuredClone(paint));   // postMessage can copy it
-        const { createCanvasContour } = await load('canvas_overlay.js');
-        assert.ok(createCanvasContour({ getContext: () => recordingContext([]) }, { useWorker: false }));
-        w.renderer.destroy(); assert.equal(w.worker().terminated, true);
+    await test('canvas contour with a worker: the page keeps its canvas, builds the first region itself, then copies images', async () => {
+        const w = await workerContour({ baseAlpha: 0.1, maxSamples: 400000 });
+        try {
+            assert.deepEqual(w.posted[0].message, { type: 'init', maxSamples: 400000 });
+            w.renderer.build('pianoSpacer', args);
+            w.view(1500); w.frame();
+            assert.equal(w.renderer.stats.renders, 2, 'first paint: base + highlight images made on the page');
+            assert.equal(w.canvas.width, 1800, 'the page draws into its own canvas');
+            assert.ok(w.calls.some((call) => call[0] === 'drawImage'));
+            assert.ok(!w.calls.some((call) => call[0] === 'stroke'), 'the visible canvas is only copied into');
+            assert.equal(w.builds().length, 0, 'centred in the region: nothing to prefetch');
+            w.view(1520); w.frame();
+            assert.equal(w.renderer.stats.renders, 2, 'scrolling inside the region makes no new images');
+        } finally { w.done(); }
     });
-    await test('worker paint slot: only the reply with the running jobId frees it (stale and duplicate replies are ignored)', async () => {
-        const w = await workerContour({ paintIntervalMs: 1 });
-        w.renderer.build('pianoSpacer', args);
-        w.view(0); w.frame();
-        const first = w.paints()[0];
-        w.view(100); w.frame();
-        assert.equal(w.paints().length, 1, 'busy: nothing new is sent while a paint runs');
-        w.reply(first.jobId + 99);                   // a stale or unknown jobId
-        await sleep(5);
-        assert.equal(w.paints().length, 1, 'a wrong jobId does not free the slot');
-        w.reply(first.jobId);                        // the real reply
-        await sleep(5);
-        assert.equal(w.paints().length, 2);
-        const second = w.paints()[1];
-        assert.equal(second.view.offsetX, 100);
-        assert.ok(second.jobId > first.jobId);
-        w.reply(first.jobId);                        // a duplicate of the old reply
-        w.view(200); w.frame();
-        assert.equal(w.paints().length, 2, 'the old jobId again does not free the new slot');
-        w.reply(second.jobId); await sleep(5);
-        assert.equal(w.paints().length, 3);
-        w.renderer.destroy();
+    await test('prefetch: near the region edge one build is sent (once per region); its bitmaps are adopted and the old images closed', async () => {
+        const w = await workerContour({ buildIntervalMs: 1 });
+        try {
+            w.renderer.build('pianoSpacer', args);
+            w.view(1500); w.frame();
+            const first = w.renderer.stats.region;                      // about 1300..2600
+            const edge = first.x + first.width - 900 - 60;              // 60 px from the right edge
+            w.view(edge); w.frame();
+            w.view(edge + 10); w.frame();
+            w.view(edge + 20); w.frame();
+            assert.equal(w.builds().length, 1, 'one request for this region, not one per frame');
+            const build = w.builds()[0];
+            assert.equal(build.view.offsetX, edge, 'built around the view at the moment it was sent');
+            assert.doesNotThrow(() => structuredClone(build));
+            const reply = w.reply(build);
+            assert.deepEqual(w.renderer.stats.region, reply.region, 'the worker region is now the cached one');
+            assert.equal(w.renderer.stats.renders, 2, 'no main-thread build');
+            w.calls.length = 0; w.frame();
+            assert.ok(w.drewImage(reply.base), 'the worker bitmap is what gets drawn');
+            const next = w.reply(build);                                 // pretend a second, duplicate reply
+            assert.ok(next.base.closed && next.hi.closed, 'a reply for a finished job is closed, not used');
+            w.view(reply.region.x + reply.region.width - 900 - 60); w.frame();
+            await sleep(5);                                              // the 1 ms interval may not have passed yet
+            assert.equal(w.builds().length, 2, 'the new region gets its own prefetch');
+            const third = w.reply(w.builds()[1]);
+            assert.ok(reply.base.closed && reply.hi.closed, 'replaced bitmaps are closed');
+            assert.ok(!third.base.closed);
+        } finally { w.done(); }
     });
-    await test('worker paint slot: changes while busy collapse into one paint with the newest state', async () => {
-        const w = await workerContour({ paintIntervalMs: 1 });
-        w.renderer.build('pianoSpacer', args);
-        w.view(0); w.frame();
-        for (const offsetX of [10, 20, 30, 40, 50]) { w.view(offsetX); w.frame(); }
-        w.renderer.setRects([{ x: 60, y: 10, width: 20, height: 20 }]); w.frame();
-        assert.equal(w.paints().length, 1);
-        w.reply(w.paints()[0].jobId); await sleep(5);
-        assert.equal(w.paints().length, 2, 'six changes while busy give one paint, not six');
-        assert.equal(w.paints()[1].view.offsetX, 50);
-        assert.deepEqual(w.paints()[1].rects, [{ x: 60, y: 10, width: 20, height: 20 }]);
-        w.reply(w.paints()[1].jobId); await sleep(5);
-        assert.equal(w.paints().length, 2, 'nothing changed since: no extra paint');
-        w.renderer.destroy();
+    await test('worker build slot: stale jobIds and replies for old settings are rejected and closed', async () => {
+        const w = await workerContour({ buildIntervalMs: 1 });
+        try {
+            w.renderer.build('pianoSpacer', args);
+            w.view(1500); w.frame();
+            const region = w.renderer.stats.region;
+            w.view(region.x + region.width - 960); w.frame();
+            const build = w.builds()[0];
+            const stale = w.reply(build, { jobId: build.jobId + 5 });
+            assert.ok(stale.base.closed, 'unknown jobId: closed');
+            assert.deepEqual(w.renderer.stats.region, region);
+            assert.equal(w.renderer.stats.buildInFlight, true, 'and the real job still holds the slot');
+            w.renderer.build('pianoSpacer', { ...args, colorlist: [[0, 0, 255], [255, 255, 0]] });   // new colours
+            w.frame();
+            assert.equal(w.renderer.stats.renders, 4, 'new settings: rebuilt on the page right away');
+            const rejectsBefore = w.renderer.stats.rejects;
+            const old = w.reply(build);
+            assert.ok(old.base.closed && old.hi.closed, 'made for the old colours: closed');
+            assert.equal(w.renderer.stats.rejects, rejectsBefore + 1);
+            assert.equal(w.renderer.stats.buildInFlight, false, 'the real jobId freed the slot');
+        } finally { w.done(); }
     });
-    await test('worker paint slot: a change before the interval is sent by one wakeup timer when it becomes due', async () => {
-        const w = await workerContour({ paintIntervalMs: 40 });
-        w.renderer.build('pianoSpacer', args);
-        w.view(0); w.frame();
-        w.reply(w.paints()[0].jobId);                // slot free, but the interval hasn't passed
-        w.view(10); w.frame();
-        w.view(20); w.frame();
-        assert.equal(w.paints().length, 1, 'too soon: not sent yet');
-        await sleep(70);
-        assert.equal(w.paints().length, 2, 'the wakeup sent it once the interval passed');
-        assert.equal(w.paints()[1].view.offsetX, 20);
-        w.reply(w.paints()[1].jobId);
-        w.view(30); w.frame();
-        w.renderer.destroy();                        // destroy cancels the pending wakeup
-        await sleep(70);
-        assert.equal(w.paints().length, 2);
+    await test('a view that leaves the cached region completely is built once on the main thread', async () => {
+        const w = await workerContour();
+        try {
+            w.renderer.build('pianoSpacer', args);
+            w.view(1500); w.frame();
+            w.view(40000); w.frame();
+            assert.equal(w.renderer.stats.renders, 4, 'jump: one main-thread build');
+            assert.ok(w.renderer.stats.region.x > 39000);
+            w.view(40020); w.frame();
+            assert.equal(w.renderer.stats.renders, 4);
+        } finally { w.done(); }
     });
-    await test('worker paint slot: a worker error frees the slot so painting continues', async () => {
-        const w = await workerContour({ paintIntervalMs: 1 });
+    await test('worker build slot: a request that is not due yet is sent by one wakeup timer', async () => {
+        const w = await workerContour({ buildIntervalMs: 40 });
+        try {
+            w.renderer.build('pianoSpacer', args);
+            w.view(1500); w.frame();
+            const region = w.renderer.stats.region;
+            w.view(region.x + region.width - 960); w.frame();
+            assert.equal(w.builds().length, 1);
+            w.reply(w.builds()[0], { region: { x: 70000, y: 0, width: 100, height: 100 } });   // doesn't help: dropped
+            w.view(region.x + region.width - 950); w.frame();
+            assert.equal(w.builds().length, 1, 'too soon after the last build');
+            await sleep(70);
+            assert.equal(w.builds().length, 2, 'the wakeup sent it');
+            assert.equal(w.builds()[1].view.offsetX, region.x + region.width - 950);
+        } finally { w.done(); }
+    });
+    await test('worker build slot: a worker error frees the slot and allows a new request', async () => {
+        const w = await workerContour({ buildIntervalMs: 1 });
         const warn = console.warn; console.warn = () => {};
         try {
             w.renderer.build('pianoSpacer', args);
-            w.view(0); w.frame();
+            w.view(1500); w.frame();
+            const region = w.renderer.stats.region;
+            w.view(region.x + region.width - 960); w.frame();
             w.worker().onerror({ message: 'boom' });
+            assert.equal(w.renderer.stats.buildInFlight, false);
             await sleep(5);
-            w.view(10); w.frame();
-            assert.equal(w.paints().length, 2);
-        } finally { console.warn = warn; w.renderer.destroy(); }
+            w.view(region.x + region.width - 955); w.frame();
+            assert.equal(w.builds().length, 2);
+        } finally { console.warn = warn; w.done(); }
     });
-    await test('contour worker ignores paints before init but still replies, then builds and draws on its OffscreenCanvas', async () => {
+    await test('without a worker the image cache still works, rebuilding on the page when the view leaves the region', async () => {
+        const w = await workerContour({ useWorker: false });
+        try {
+            assert.equal(w.posted.length, 0, 'no worker started');
+            w.renderer.build('pianoSpacer', args);
+            w.view(1500); w.frame();
+            const region = w.renderer.stats.region;
+            w.view(region.x + region.width - 950); w.frame();
+            assert.equal(w.renderer.stats.renders, 2, 'still inside: copied');
+            w.view(region.x + region.width - 850); w.frame();
+            assert.equal(w.renderer.stats.renders, 4, 'past the edge: rebuilt here');
+        } finally { w.done(); }
+    });
+    await test('contour worker: build replies with the region and two transferred ImageBitmaps, or null, always with the jobId', async () => {
         const replies = [];
-        global.self = { postMessage: (message) => replies.push(message) };   // set before the first import
+        global.self = { postMessage: (message, transfer) => replies.push({ message, transfer }) };   // before the first import
         global.Path2D = class { moveTo() {} lineTo() {} bezierCurveTo() {} closePath() {} };
-        delete global.OffscreenCanvas;                                     // no image cache: draws directly
-        await load('contour_worker.js');
-        const calls = [];
-        const canvas = { width: 0, height: 0, getContext: () => recordingContext(calls) };
-        const paint = { type: 'paint', jobId: 7, args, rects: [], ratio: 2, baseAlpha: 0.1,
-            view: { width: 900, height: 600, offsetX: 1000, offsetY: 100 }, songSize: { width: 50000, height: 2000 } };
-        self.onmessage({ data: paint });
-        assert.equal(calls.length, 0);
-        assert.deepEqual(replies, [{ type: 'painted', jobId: 7 }]);
-        self.onmessage({ data: { type: 'init', canvas } });
-        self.onmessage({ data: { ...paint, jobId: 8 } });
-        assert.equal(canvas.width, 1800); assert.equal(canvas.height, 1200);
-        assert.ok(calls.some((call) => call[0] === 'stroke'));
-        assert.deepEqual(replies.at(-1), { type: 'painted', jobId: 8 });
-        self.onmessage({ data: { ...paint, jobId: 9, view: { ...paint.view, width: NaN } } });   // invalid view: no region
-        assert.deepEqual(replies.at(-1), { type: 'painted', jobId: 9 }, 'replies even when the paint draws nothing');
+        global.OffscreenCanvas = FakeImage;
+        try {
+            await load('contour_worker.js');
+            self.onmessage({ data: { type: 'init', maxSamples: 500000 } });
+            const build = { type: 'build', jobId: 4, key: 'k', args, ratio: 2,
+                view: { width: 900, height: 600, offsetX: 1000, offsetY: 100 }, songSize: { width: 50000, height: 2000 } };
+            self.onmessage({ data: build });
+            const { message, transfer } = replies.at(-1);
+            assert.equal(message.type, 'built'); assert.equal(message.jobId, 4); assert.equal(message.key, 'k');
+            assert.ok(message.region.x <= 1000 && message.region.x + message.region.width >= 1900);
+            assert.equal('paths' in message.region, false, 'only the rectangle is sent back');
+            assert.deepEqual(transfer, [message.base, message.hi], 'bitmaps are moved, not copied');
+            assert.equal(message.base.width, Math.ceil(message.region.width * 2));
+            self.onmessage({ data: { ...build, jobId: 5, view: { ...build.view, width: NaN } } });
+            assert.deepEqual([replies.at(-1).message.jobId, replies.at(-1).message.region, replies.at(-1).transfer], [5, null, []]);
+            delete global.OffscreenCanvas;
+            self.onmessage({ data: { ...build, jobId: 6 } });
+            assert.deepEqual([replies.at(-1).message.jobId, replies.at(-1).message.region], [6, null], 'no OffscreenCanvas: replies with nothing');
+        } finally { delete global.OffscreenCanvas; }
     });
     // Fake OffscreenCanvas for the image cache: counts images made and records their draw calls.
     function imageFactory() {

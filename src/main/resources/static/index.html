@@ -393,7 +393,7 @@
     const surface = useSvg ? pianoSvg : pianoContourCanvas;
     const pianoSpacer = document.getElementById("pianoSpacer");
     const pianoContour = useSvg ? createSvgContour(pianoSvg)
-        : createCanvasContour(pianoContourCanvas, { baseAlpha: 0.1 });
+        : createCanvasContour(pianoContourCanvas, { baseAlpha: 0.1, useWorker: true });
     showNoteRects = rects => pianoContour.setRects(rects);
     showNoteRects(noteRects);
     function placePianoContour() {

@@ -27,14 +27,18 @@ Run from the repo root. Close other apps. Use the same power settings (plugged i
 
 ## Contour worker
 
-The canvas contour builds and draws in `contour_worker.js` when the browser supports it (`Worker` and `canvas.transferControlToOffscreen`); otherwise it falls back to the main thread. `createCanvasContour(canvas, { useWorker: false })` forces the fallback.
+The page owns the contour canvas and paints it every frame by copying cached region images (`createRegionRasterizer` in `rasterize_endpoint.js`). Only building new regions moves to `contour_worker.js`, when the browser supports it (`Worker` and an offscreen canvas). `createCanvasContour(canvas, { useWorker: false })` builds every region on the page instead.
 
-How the page and worker talk (all in `canvas_overlay.js` and `contour_worker.js`):
+How the page and worker talk (`canvas_overlay.js` and `contour_worker.js`):
 
-- One paint at a time: each `paint` gets a `jobId` from the rate gate; the worker answers `{ type: "painted", jobId }` and only that answer frees the slot.
-- Newest only: changes while a paint runs aren't sent; when the slot frees, one paint goes out with the latest state.
-- Interval + wakeup: paints are at least `paintIntervalMs` apart (default 16 ms); a change that comes too soon is sent by one timer when it's due.
-- Cached images (`createRegionRasterizer` in `rasterize_endpoint.js`): the worker strokes each region once into an image (plus a highlight image once a note is pressed) and copies it on every paint. An image is only reused for the same region, pixel ratio, colours and line width; otherwise it's rejected and drawn again.
+- `build` (page → worker): `{ type: "build", jobId, key, view, songSize, args, ratio }`. The worker plans the region, fills the noise, builds the paths, strokes a base and a highlight image and turns them into ImageBitmaps.
+- `built` (worker → page): `{ type: "built", jobId, key, region: { x, y, width, height } | null, ratio, base, hi }`, with the bitmaps in the transfer list (moved, not copied). Sent for every build, also when nothing was made.
+- Prefetch: when the view comes within `prefetchPx` (default 96, half the margin) of the cached region's edge, one build is sent for a region around the current view. It is sent once per cached region.
+- Until the bitmaps arrive, the old images keep being drawn (the margin still covers the view). Only if the view leaves the old region completely is the region built once on the page.
+- Request identity: each build carries a `jobId` from the rate gate; only the reply with the running `jobId` frees the slot, and only its bitmaps can be used.
+- Newest only + interval + wakeup: a build always uses the view at the moment it's sent; builds are `buildIntervalMs` apart (default 16 ms), and a request that isn't due yet is sent by one timer.
+- Reject incompatible images: a reply for another `key` (settings, song size or zoom changed meanwhile), or one that covers less of the view than the current images, is closed and dropped.
+- Free memory: replaced and rejected bitmaps are closed (`ImageBitmap.close()`).
 
 ### Automated (Node)
 
@@ -43,17 +47,19 @@ How the page and worker talk (all in `canvas_overlay.js` and `contour_worker.js`
 | Test | What it checks |
 |---|---|
 | a null region … clears the canvas and draws nothing | `rasterizeEndpoint` with `region: null` resizes for the pixel ratio and clears, with no `stroke` |
-| canvas contour with a worker … | with a fake `Worker`: creating the contour sends `init` and transfers the canvas; a `paint` message with a `jobId`, `ratio`, `songSize`, `baseAlpha`; the message can be copied by `postMessage`; the page never calls `getContext` after the transfer |
-| worker paint slot: only the reply with the running jobId frees it … | request identity: a wrong or old `jobId` in a `painted` reply doesn't free the slot; only the running one does |
-| worker paint slot: changes while busy collapse … | newest only: six changes during one paint give one follow-up paint, with the last view and rects |
-| worker paint slot: a change before the interval … | interval + wakeup: a change that isn't due yet is sent by one timer when it is; `destroy()` cancels that timer |
-| worker paint slot: a worker error frees the slot … | `onerror` frees the slot, so painting doesn't stop for good |
-| contour worker ignores paints before init but still replies … | the worker's `onmessage` called directly: it always replies `painted` with the `jobId` (before `init`, after drawing, and when there's nothing to draw) |
+| canvas contour with a worker: the page keeps its canvas … | `init` is sent; the first region is built on the page (base + highlight); the visible canvas is only copied into (`drawImage`, never `stroke`); scrolling inside the region makes no new images |
+| prefetch: near the region edge one build is sent … | one `build` per region, not per frame, with the view at send time; the reply's region becomes the cached one and its bitmap is drawn; a duplicate reply is closed; replaced bitmaps are closed |
+| worker build slot: stale jobIds and replies for old settings … | an unknown `jobId` is closed and doesn't free the slot; after a colour change, the old reply is closed and counted as rejected |
+| a view that leaves the cached region completely … | a jump far away builds once on the page, then copies again |
+| worker build slot: a request that is not due yet … | interval + wakeup: a request inside the interval is sent by the timer, with the latest view |
+| worker build slot: a worker error frees the slot … | `onerror` frees the slot and allows a new request |
+| without a worker the image cache still works … | `useWorker: false`: no worker; copied while inside the region, rebuilt on the page past its edge |
+| contour worker: build replies with the region and two transferred ImageBitmaps … | the worker's `onmessage` called directly: a `built` reply with the region rectangle (no paths), bitmaps in the transfer list at the right size; `region: null` for an invalid view or without `OffscreenCanvas`; always the `jobId` |
 | image cache: scrolling inside a region copies … | with a fake `OffscreenCanvas`: lines are stroked into an image once per region; later paints only `drawImage`; the highlight image is made only once a note is pressed |
-| image cache: rejects images made for another region … | reject incompatible images: a new region, pixel ratio or colours makes a new image; matching requests reuse it; regions over the size limit are drawn directly |
-| Canvas viewport/DPR/masking … (existing) | the main-thread fallback (its fake canvas has no `transferControlToOffscreen`) |
+| image cache: rejects images made for another region … | a new region, pixel ratio or colours makes a new image; matching requests reuse it; regions over the size limit are drawn directly |
+| Canvas viewport/DPR/masking … (existing) | without any offscreen canvas (plain Node), everything is drawn directly |
 
-These don't start a real thread or transfer a real canvas. That part needs the browser checks below.
+These don't start a real thread or make real ImageBitmaps. That part needs the browser checks below.
 
 How the tests fake the browser: they set globals before importing a module (`window`, `requestAnimationFrame`, `Worker`, `Path2D`, `self`), use a recording 2D context (a `Proxy` that logs each method call), and remove `global.Worker` afterwards. Node loads each module once, so `global.self` must exist before `contour_worker.js` is first imported: it assigns `self.onmessage` at load time.
 
@@ -61,16 +67,16 @@ How the tests fake the browser: they set globals before importing a module (`win
 
 1. Start the app: `./mvnw spring-boot:run` (PowerShell: `.\mvnw.cmd spring-boot:run`), then open `http://localhost:8080` with the canvas renderer selected.
 2. DevTools:
-   - Console: no errors. A 404 or `SyntaxError` naming `contour_worker.js` means the worker didn't load; `InvalidStateError` means the page touched the canvas after transferring it.
+   - Console: no errors. A 404 or `SyntaxError` naming `contour_worker.js` means the worker didn't load (the contour still works, built on the page).
    - Network: `contour_worker.js`, `contour.js`, `region_cache.js`, `rasterize_endpoint.js`, `geometry.js` and `perlin_gen.js` all load with 200.
-   - Sources → Threads (Chrome) or Debugger → Threads (Firefox): `contour_worker.js` is listed. A breakpoint in its `onmessage` is hit when you scroll.
+   - Sources → Threads (Chrome) or Debugger → Threads (Firefox): `contour_worker.js` is listed. A breakpoint in its `onmessage` is hit when you scroll near the edge of the cached region, not on every frame.
 3. Behaviour:
    - [ ] the piano contour draws and follows scrolling, forwards and back
    - [ ] it stays sharp after browser zoom (devicePixelRatio changes)
    - [ ] pressed notes show the highlight colours; opaque notes stay cut out
    - [ ] nothing is drawn past the end of the song
    - [ ] the settings preview still redraws while dragging its sliders (it has its own worker)
-4. Effect: record a Performance profile while scrolling quickly, once as is and once with `useWorker: false` in `index.html`. With the worker, contour building and drawing should be on the worker's track and the main thread should show short `postMessage` calls.
+4. Effect: record a Performance profile while scrolling quickly, once as is and once with `useWorker: false` in `index.html`. Both should show a short `drawImage` on the main thread every frame. Without the worker, there's also a long task each time the view crosses into a new region (noise + contour + stroking the images); with it, that work is on the worker's track and the main thread only adopts the bitmaps.
 
 ## Rules
 

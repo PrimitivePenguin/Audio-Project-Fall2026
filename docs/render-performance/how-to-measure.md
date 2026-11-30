@@ -29,6 +29,13 @@ Run from the repo root. Close other apps. Use the same power settings (plugged i
 
 The canvas contour builds and draws in `contour_worker.js` when the browser supports it (`Worker` and `canvas.transferControlToOffscreen`); otherwise it falls back to the main thread. `createCanvasContour(canvas, { useWorker: false })` forces the fallback.
 
+How the page and worker talk (all in `canvas_overlay.js` and `contour_worker.js`):
+
+- One paint at a time: each `paint` gets a `jobId` from the rate gate; the worker answers `{ type: "painted", jobId }` and only that answer frees the slot.
+- Newest only: changes while a paint runs aren't sent; when the slot frees, one paint goes out with the latest state.
+- Interval + wakeup: paints are at least `paintIntervalMs` apart (default 16 ms); a change that comes too soon is sent by one timer when it's due.
+- Cached images (`createRegionRasterizer` in `rasterize_endpoint.js`): the worker strokes each region once into an image (plus a highlight image once a note is pressed) and copies it on every paint. An image is only reused for the same region, pixel ratio, colours and line width; otherwise it's rejected and drawn again.
+
 ### Automated (Node)
 
 `render-performance-tests.js` covers what can run without a browser:
@@ -36,8 +43,14 @@ The canvas contour builds and draws in `contour_worker.js` when the browser supp
 | Test | What it checks |
 |---|---|
 | a null region … clears the canvas and draws nothing | `rasterizeEndpoint` with `region: null` resizes for the pixel ratio and clears, with no `stroke` |
-| canvas contour with a worker … | with a fake `Worker`: creating the contour sends `init` and transfers the canvas; one `paint` message per frame with `ratio`, `songSize`, `baseAlpha`; the message can be copied by `postMessage`; the page never calls `getContext` after the transfer |
-| contour worker ignores paints before init … | the worker's `onmessage` called directly: a paint before `init` does nothing, then it resizes and draws on the canvas it was given |
+| canvas contour with a worker … | with a fake `Worker`: creating the contour sends `init` and transfers the canvas; a `paint` message with a `jobId`, `ratio`, `songSize`, `baseAlpha`; the message can be copied by `postMessage`; the page never calls `getContext` after the transfer |
+| worker paint slot: only the reply with the running jobId frees it … | request identity: a wrong or old `jobId` in a `painted` reply doesn't free the slot; only the running one does |
+| worker paint slot: changes while busy collapse … | newest only: six changes during one paint give one follow-up paint, with the last view and rects |
+| worker paint slot: a change before the interval … | interval + wakeup: a change that isn't due yet is sent by one timer when it is; `destroy()` cancels that timer |
+| worker paint slot: a worker error frees the slot … | `onerror` frees the slot, so painting doesn't stop for good |
+| contour worker ignores paints before init but still replies … | the worker's `onmessage` called directly: it always replies `painted` with the `jobId` (before `init`, after drawing, and when there's nothing to draw) |
+| image cache: scrolling inside a region copies … | with a fake `OffscreenCanvas`: lines are stroked into an image once per region; later paints only `drawImage`; the highlight image is made only once a note is pressed |
+| image cache: rejects images made for another region … | reject incompatible images: a new region, pixel ratio or colours makes a new image; matching requests reuse it; regions over the size limit are drawn directly |
 | Canvas viewport/DPR/masking … (existing) | the main-thread fallback (its fake canvas has no `transferControlToOffscreen`) |
 
 These don't start a real thread or transfer a real canvas. That part needs the browser checks below.

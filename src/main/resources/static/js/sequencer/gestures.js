@@ -2,6 +2,8 @@
 function createGestures(editorState, actions) {
     const { pianoCanvas, KEYBOARD_WIDTH, RULER_HEIGHT, engine, pianoViewport, selectedIds, playbackFollow } = editorState;
 
+    let suppressNextContextMenuAt = 0;
+    let rightEraseGesture = null;
     let suppressTrackOpen = false;
 
     function canvasPoint(event) {
@@ -122,47 +124,13 @@ function createGestures(editorState, actions) {
         actions.renderPianoRoll();
     }
 
-    //
     function handleCanvasContextMenu(event) {
-        event.preventDefault();   //prevents right-click menu
-
-        if (
-            editorState.workspaceMode !== 'piano' ||
-            editorState.databaseProject?.role === 'VIEWER'
-        )
-        {
-            return;
+        event.preventDefault();
+        if (performance.now() < suppressNextContextMenuAt) {
+            suppressNextContextMenuAt = 0;
+            event.stopPropagation();
         }
-
-        const point = canvasPoint(event);          //mouse position
-        const candidates = candidatesAt(point);      //notes at position
-
-        if (!candidates.length) {
-            return;
-        }
-
-        const note = candidates[0];
-        const before = actions.snapshotNotes();
-
-        engine.sequence.removeById(note.id);      //delete note by ID
-
-        selectedIds.delete(note.id);       //deselects note
-
-        editorState.overlapIds = editorState.overlapIds.filter(          //removes note from list of overlapping notes
-            (id) => id !== note.id
-        );
-
-        if (editorState.selectedNoteId === note.id) {                          //selects remaining notes if any
-            editorState.selectedNoteId = [...selectedIds][0] ?? null;
-        }
-
-        actions.recordEdit(before);               //undo history
-        actions.refreshNoteControls();           //updates editor
-        actions.updateCompositionSummary();        //refreshes info on composition
-        actions.renderPianoRoll();                //redraws piano roll
     }
-
-    // 
 
     function dragThreshold() {
         return editorState.snapMode === 'free' ? Math.min(3, editorState.STEP_WIDTH * engine.sequence.tickToStep(0.5)) : 3;
@@ -316,6 +284,19 @@ function createGestures(editorState, actions) {
     }
 
     function cancelEditorGesture() {
+
+        if (rightEraseGesture) {
+            const gesture = rightEraseGesture;
+            rightEraseGesture = null;
+            releasePointer(gesture.pointerId);
+            if (gesture.deletedAny) {
+                actions.recordEdit(gesture.before);
+                actions.refreshNoteControls();
+                actions.updateCompositionSummary();
+                actions.renderPianoRoll();
+            }
+        }
+
         editorState.arrangement.cancelGesture();
         if (editorState.trackGesture) {
             const pointerId = editorState.trackGesture.pointerId;
@@ -403,6 +384,46 @@ function createGestures(editorState, actions) {
     }
 
     function beginGesture(event) {
+        if (event.button === 2) {
+            if (
+            editorState.workspaceMode !== 'piano' ||
+            editorState.databaseProject?.role === 'VIEWER' ||
+            editorState.editGesture ||
+            editorState.resizeGesture ||
+            editorState.cursorGesture ||
+            editorState.trackGesture ||
+            editorState.arrangement.gesture
+            ) {
+                return;
+        }
+
+        const erasePoint = canvasPoint(event);
+        if (erasePoint.x < KEYBOARD_WIDTH || erasePoint.y < RULER_HEIGHT) {
+            return;
+        }
+
+        const before = actions.snapshotNotes();
+        const deletedAny = eraseNoteAtPoint(erasePoint);
+
+        rightEraseGesture = {
+            pointerId: event.pointerId,
+            before,
+            deletedAny
+        };
+
+        editorState.suppressResizeClick = true;
+        pianoCanvas.setPointerCapture(event.pointerId);
+        pianoCanvas.style.cursor = 'not-allowed';
+        event.preventDefault();
+
+        if (deletedAny) {
+            actions.refreshNoteControls();
+            actions.updateCompositionSummary();
+            actions.renderPianoRoll();
+            }
+        return;
+        }
+
         if (editorState.editGesture || editorState.resizeGesture || editorState.cursorGesture || editorState.trackGesture || editorState.arrangement.gesture || event.button !== 0) {
             return;
         }
@@ -488,6 +509,19 @@ function createGestures(editorState, actions) {
     }
 
     function moveGesture(event) {
+        if (rightEraseGesture) {
+            if (event.pointerId !== rightEraseGesture.pointerId) {
+            return;
+        }
+        const erasePoint = canvasPoint(event);
+        if (eraseNoteAtPoint(erasePoint)) {
+            rightEraseGesture.deletedAny = true;
+            actions.refreshNoteControls();
+            actions.updateCompositionSummary();
+            actions.renderPianoRoll();
+            }
+            return;
+        }
         if (editorState.arrangement.gesture) { editorState.arrangement.move(event); return; }
         if (editorState.trackGesture) {
             if (editorState.trackGesture.pointerId === event.pointerId) {
@@ -552,6 +586,28 @@ function createGestures(editorState, actions) {
     }
 
     function finishGesture(event) {
+
+        if (rightEraseGesture) {
+            if (event.pointerId !== rightEraseGesture.pointerId) {
+            return;
+            }
+            const erasePoint = canvasPoint(event);
+            if (eraseNoteAtPoint(erasePoint)) {
+            rightEraseGesture.deletedAny = true;
+            }
+            const gesture = rightEraseGesture;
+            rightEraseGesture = null;
+            suppressNextContextMenuAt = performance.now() + 250;
+            releasePointer(gesture.pointerId);
+            if (gesture.deletedAny) {
+                actions.recordEdit(gesture.before);
+                actions.refreshNoteControls();
+                actions.updateCompositionSummary();
+                actions.renderPianoRoll();
+            }
+            return;
+        }
+
         if (editorState.arrangement.gesture) {
             if (editorState.arrangement.gesture.pointerId === event.pointerId) {
                 editorState.arrangement.finish(event);
@@ -615,8 +671,9 @@ function createGestures(editorState, actions) {
     }
 
     function bind() {
+        pianoCanvas.addEventListener('contextmenu', handleCanvasContextMenu);
         pianoCanvas.onclick = handleCanvasClick;
-        pianoCanvas.oncontextmenu = handleCanvasContextMenu;
+        //pianoCanvas.oncontextmenu = handleCanvasContextMenu;
         pianoCanvas.ondblclick = (event) => {
             if (editorState.workspaceMode !== 'tracks' || editorState.trackGesture || suppressTrackOpen || canvasPoint(event).x < 24) {
                 return;
@@ -628,13 +685,31 @@ function createGestures(editorState, actions) {
         pianoCanvas.onpointermove = moveGesture;
         pianoCanvas.onpointerup = finishGesture;
         pianoCanvas.onpointercancel = (event) => {
-            if (editorState.editGesture?.pointerId === event.pointerId || editorState.arrangement.gesture?.pointerId === event.pointerId) {
+            if (editorState.editGesture?.pointerId === event.pointerId || editorState.arrangement.gesture?.pointerId === event.pointerId || rightEraseGesture?.pointerId === event.pointerId) {
                 cancelEditorGesture();
             } else {
                 cancelPointerGesture(event);
             }
         };
         pianoCanvas.onlostpointercapture = pianoCanvas.onpointercancel;
+    }
+
+    function eraseNoteAtPoint(point) {
+        const candidates = candidatesAt(point);
+        if (!candidates.length) {
+            return false;
+        }
+
+        const note = candidates[0];
+        engine.sequence.removeById(note.id);
+        selectedIds.delete(note.id);
+        editorState.overlapIds = editorState.overlapIds.filter((id) => id !== note.id);
+
+        if (editorState.selectedNoteId === note.id) {
+            editorState.selectedNoteId = [...selectedIds][0] ?? null;
+        }
+
+        return true;
     }
 
     return { bind, canvasPoint, moveCursor, releasePointer, cancelEditorGesture, moveTrackGesture, updateTrackDragScroll };

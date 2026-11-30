@@ -1,4 +1,4 @@
-import { generatePerlin } from "./perlin_gen.js";
+import { generatePerlin, getNoise } from "./perlin_gen.js";
 import { getViewBounds, checkInputs, planRegion, checkBudget, MAX_SAMPLES } from "./geometry.js"
 
 // A small LRU of overscanned, grid-aligned windows. No composition-sized allocation.
@@ -55,8 +55,9 @@ export class ContourRegionCache {
         field.offsetXCells = plan.offsetXCells;
         field.offsetYCells = plan.offsetYCells;
 
-        generatePerlin(field, args.scale, args.dampening, 0, args.settings.height ?? 1);
-        
+        // settings.seed picks the noise; settings is in the key, so a new seed clears the cache.
+        generatePerlin(field, args.scale, args.dampening, 0, args.settings.height ?? 1, getNoise(args.settings.seed));
+
         // 5. build contours
         const region = { x: plan.x, y: plan.y, width: plan.width, height: plan.height, paths: this.buildPaths(field, args.levels, args.settings) };
         this.buildCount++;

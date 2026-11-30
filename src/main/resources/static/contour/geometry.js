@@ -32,29 +32,30 @@ function checkInputs(view, res) {
     return Number.isFinite(bounds.right) && Number.isFinite(bounds.bottom);
 }
 
-function planRegion(view, songSize, res, marginPx = 192) {
+function planRegion(view, songSize, res, marginX = 192, marginY = 192) {
     if (!checkInputs(view, res)) return null;
 
     if (!songSize ||
         !Number.isFinite(songSize.width) || !Number.isFinite(songSize.height) ||
         songSize.width <= 0 || songSize.height <= 0)  {return null; }
 
-    if (!Number.isFinite(marginPx) || marginPx < 0) return null;
+    if (![marginX, marginY].every((m) => Number.isFinite(m) && m >= 0)) return null;
 
     const bounds = getViewBounds(view);
 
     // If view is outside songSize, reject it
     if (bounds.right <= 0 || bounds.bottom <= 0 || bounds.left >= songSize.width || bounds.top >= songSize.height) return null;
 
-    const marginCells = Math.ceil(marginPx / res);
+    const marginCellsX = Math.ceil(marginX / res);
+    const marginCellsY = Math.ceil(marginY / res);
 
     const maxX = Math.ceil(songSize.width / res);
     const maxY = Math.ceil(songSize.height / res);
 
-    const leftCell = Math.max(0, Math.floor(bounds.left / res) - marginCells);
-    const topCell = Math.max(0, Math.floor(bounds.top / res) - marginCells);
-    const rightCell = Math.min(maxX, Math.ceil(bounds.right / res) + marginCells);
-    const bottomCell = Math.min(maxY, Math.ceil(bounds.bottom / res) + marginCells);
+    const leftCell = Math.max(0, Math.floor(bounds.left / res) - marginCellsX);
+    const topCell = Math.max(0, Math.floor(bounds.top / res) - marginCellsY);
+    const rightCell = Math.min(maxX, Math.ceil(bounds.right / res) + marginCellsX);
+    const bottomCell = Math.min(maxY, Math.ceil(bounds.bottom / res) + marginCellsY);
 
     if (![leftCell, topCell, rightCell, bottomCell].every(Number.isSafeInteger)) return null;
 

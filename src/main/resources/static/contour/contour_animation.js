@@ -1,6 +1,6 @@
 // from https://github.com/PrimitivePenguin/contour
 import { draw } from "./contour.js"
-import { generatePerlin } from "./perlin_gen.js"
+import { generatePerlin, getNoise } from "./perlin_gen.js"
 import { createClock, phaseAt, pause, resume } from "./active_clock.js"
 import { createGate, due, started, settled } from "./rate_gate.js"
 
@@ -13,12 +13,14 @@ const TOOLBAR_UPDATE_INTERVAL_MS = 250;
 const PHASE_SECONDS_PER_INCREMENT = 1;
 
 // One state object per SVG element id, so several contours can run at once.
-// { field, num_color, colorlist, dampening, scale, settings,
+// { field, num_color, colorlist, dampening, scale, settings, noise,
 //   clock, gate, animationID, isAnimating, stopped }
 const animations = new Map();
 
-// Removes the previous frame's paths and draws a new one into the given SVG
-function drawInto(elementId, field, num_color, colorlist, offcolorlist, dampening, scale, time, settings = {}) {
+// Removes the previous frame's paths and draws a new one into the given SVG.
+// noise: the Perlin instance to sample (from getNoise(settings.seed)).
+function drawInto(elementId, field, num_color, colorlist, offcolorlist, dampening, scale, time, settings = {},
+                  noise = getNoise(settings.seed)) {
     const svg = document.getElementById(elementId);
     if (!svg) {
         console.warn(`contour: no element with id "${elementId}"`);
@@ -31,7 +33,7 @@ function drawInto(elementId, field, num_color, colorlist, offcolorlist, dampenin
     const hi = svg.querySelector(":scope > g.hi");
     const target = base ? { base, hi } : { base: svg };
     const baseColors = base ? (offcolorlist ?? colorlist) : colorlist;
-    const modulatedField = generatePerlin(field, scale, dampening, time, settings.height ?? 1);
+    const modulatedField = generatePerlin(field, scale, dampening, time, settings.height ?? 1, noise);
     draw(target, modulatedField, num_color, baseColors, settings, colorlist);
     return true;
 }
@@ -47,7 +49,7 @@ function animateLoop(timestamp, elementId) {
         const t = phaseAt(a.clock, timestamp);
         let ok;
         try {
-            ok = drawInto(elementId, a.field, a.num_color, a.colorlist, a.colorlist, a.dampening, a.scale, t, a.settings);
+            ok = drawInto(elementId, a.field, a.num_color, a.colorlist, a.colorlist, a.dampening, a.scale, t, a.settings, a.noise);
         } finally {
             // draw() is synchronous today, so the job settles right away.
             a.gate = settled(a.gate, jobId);
@@ -71,6 +73,7 @@ function halt(a) {
 
 // Starts (or restarts with new settings) the animation in the SVG with this id.
 // Note: field must come from its own setup() call; generatePerlin overwrites it every frame.
+// settings.seed picks the noise (default DEFAULT_SEED in perlin_gen.js).
 export function startAnimation(field, colors, colorlist, increment, dampening, scale, settings = {}, elementId = DEFAULT_ID) {
     const prev = animations.get(elementId);
     // Keep the phase on restart so it doesn't jump.
@@ -78,6 +81,7 @@ export function startAnimation(field, colors, colorlist, increment, dampening, s
     stopAnimation(elementId);
     animations.set(elementId, {
         field, num_color: colors, colorlist, dampening, scale, settings,
+        noise: getNoise(settings.seed),
         clock: createClock(phase, increment / PHASE_SECONDS_PER_INCREMENT),
         gate: createGate(UPDATE_INTERVAL_MS, { maxMs: 1000}),
         animationID: null, isAnimating: false, stopped: false,

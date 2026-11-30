@@ -404,6 +404,7 @@
         const bottomInset = Math.max(0, height - (pianoSpacer.offsetHeight - piano.scrollTop));
         surface.style.clipPath = `inset(${rulerHeight}px ${rightInset}px ${bottomInset}px ${keyboardWidth}px)`;
         pianoContour.setView({ width, height, offsetX: piano.scrollLeft, offsetY: piano.scrollTop,
+            songSize: { width: pianoSpacer.offsetWidth, height: pianoSpacer.offsetHeight },
             clip: { x: keyboardWidth, y: rulerHeight, width: Math.max(0, width - keyboardWidth - rightInset), height: Math.max(0, height - rulerHeight - bottomInset) } });
     }
     pianoContour.build("pianoSpacer", canvasArgs);

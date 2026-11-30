@@ -32,14 +32,38 @@ class Svg {
     await test('contour bounds are independent of timeline length; nearby scroll reuses paths and LRU stays bounded', () => {
         const cache = new ContourRegionCache((field) => field.length * field[0].length);
         const view = { width: 900, height: 600, offsetX: 0, offsetY: 0 };
-        const first = cache.get(view, args);
-        assert.equal(cache.get({ ...view, offsetX: 100 }, args), first);
+        const song = { width: 65536 * 38 + 1000, height: 2000 };
+        const first = cache.get(view, song, args);
+        assert.equal(cache.get({ ...view, offsetX: 100 }, song, args), first);
         for (const steps of [16, 1024, 16384, 65536]) {
-            const region = cache.get({ ...view, offsetX: steps * 38, offsetY: 1100 }, args);
+            const region = cache.get({ ...view, offsetX: steps * 38, offsetY: 1100 }, song, args);
             assert.ok(region.width <= 1320 && region.height <= 1020);
             assert.ok(cache.regions.length <= 3);
             assert.ok(region.paths < 14000);
         }
+    });
+    await test('regions are clamped to the song, reused past its end, and null outside it or over budget', () => {
+        const cache = new ContourRegionCache((field) => field.length * field[0].length);
+        const song = { width: 5000, height: 1000 };
+        const view = { width: 900, height: 600, offsetX: 4500, offsetY: 300 };
+        const end = cache.get(view, song, args);
+        assert.ok(end.x + end.width <= song.width + args.res && end.y + end.height <= song.height + args.res);
+        const builds = cache.buildCount;
+        assert.equal(cache.get({ ...view, offsetX: 4490 }, song, args), end);
+        assert.equal(cache.buildCount, builds);
+        assert.equal(cache.get({ ...view, offsetX: 6000 }, song, args), null);
+        assert.equal(cache.get(view, null, args), null);
+        assert.equal(cache.get({ ...view, width: NaN }, song, args), null);
+        const big = { width: 1280, height: 720, offsetX: 0, offsetY: 0 };
+        assert.equal(cache.get(big, { width: 1e6, height: 1e6 }, { ...args, res: 1 }), null);
+    });
+    await test('res 1 builds finite geometry when the cell budget is raised', () => {
+        const cache = new ContourRegionCache(buildContourStrings, 3, { maxSamples: 5_000_000 });
+        const view = { width: 1280, height: 720, offsetX: 2000, offsetY: 200 };
+        const region = cache.get(view, { width: 100000, height: 2000 }, { ...args, res: 1 });
+        assert.ok(region);
+        assert.ok(region.paths.some((d) => d.length));
+        assert.ok(region.paths.every((d) => !/NaN|Infinity/.test(d)));
     });
     await test('global Perlin cell sampling is identical across adjacent windows and the original field', () => {
         const field = Array.from({ length: 100 }, () => new Float64Array(50));
@@ -53,7 +77,8 @@ class Svg {
         for (const curve of ['segments', 'linear', 'catmullRom', 'bspline', 'natural']) {
             const cache = new ContourRegionCache(buildContourStrings);
             for (const x of [0, 38 * 16384, 50000]) {
-                const region = cache.get({ width: 200, height: 100, offsetX: x, offsetY: 300 }, { ...args, settings: { ...args.settings, curve } });
+                const region = cache.get({ width: 200, height: 100, offsetX: x, offsetY: 300 }, { width: 38 * 16384 + 1000, height: 1000 },
+                    { ...args, settings: { ...args.settings, curve } });
                 assert.ok(region.paths.some((d) => d.length));
                 assert.ok(region.paths.every((d) => !/NaN|Infinity/.test(d)));
             }
@@ -79,7 +104,7 @@ class Svg {
         const renderer = createCanvasContour(canvas);
         renderer.build('pianoSpacer', args);
         renderer.setView({ width: 900, height: 600, offsetX: 620000, offsetY: 400,
-            clip: { x: 100, y: 32, width: 800, height: 568 } });
+            songSize: { width: 700000, height: 2000 }, clip: { x: 100, y: 32, width: 800, height: 568 } });
         renderer.setRects([{ x: 620100, y: 450, width: 30, height: 22 }]);
         assert.equal(frames.length, 1); frames.shift()();
         assert.equal(canvas.width, 1800); assert.equal(canvas.height, 1200);

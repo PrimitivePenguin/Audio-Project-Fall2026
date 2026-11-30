@@ -39,6 +39,8 @@ function createRendering(editorState, actions) {
     }
 
     function renderPianoRoll() {
+        const diagnostics = actions.syncDiagnostics;
+        const start = diagnostics?.applying ? diagnostics.begin() : null;
         editorState.pendingViewportRender = false;
         actions.refreshZoomMinimum();
         const width = pianoViewport.clientWidth;
@@ -94,6 +96,12 @@ function createRendering(editorState, actions) {
             document.dispatchEvent(new CustomEvent('jukebox:notes', { detail: noteRects }));
         }
         actions.drawAutomationLane();
+        actions.presenceModelChanged();
+        if (start) {
+            const elapsed = diagnostics.monotonic() - start.time;
+            diagnostics.applying.renderMs += elapsed;
+            diagnostics.record('editor canvas draw ms', elapsed);
+        }
     }
 
     function prepareCanvas(width, height) {
@@ -453,5 +461,5 @@ function createRendering(editorState, actions) {
         return TrackOverview.color(trackId);
     }
 
-    return { invalidateRenderIndex, getRenderIndex, renderPianoRoll, noteColor };
+    return { invalidateRenderIndex, getRenderIndex, visibleRenderNotes, renderPianoRoll, noteColor };
 }

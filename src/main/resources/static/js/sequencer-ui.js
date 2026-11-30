@@ -79,6 +79,7 @@ async function startSequencer({
         createSelection,
         createViewportUI,
         createHistory,
+        createPresenceUI,
         createProjectUI,
         createTransportUI,
         createGestures,

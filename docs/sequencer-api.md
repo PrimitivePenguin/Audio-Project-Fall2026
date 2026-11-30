@@ -689,3 +689,31 @@ Large editor MIDI imports use cancellable `MidiIO.parseAsync()` workers when ava
 The exporter uses the shared live/offline strip builder for lane and master gain, stereo pan, filters, delay and reverb. It schedules the same automation curves, follows the compiled tempo map and lets used effects decay after the final signal. See [mixer effects](effects.md) and [automation](automation.md).
 
 The worker encodes 44.1 kHz stereo as 16-bit PCM WAV or 192 kbps MP3. WAV preserves the exact rendered frame count. MP3 is lossy and may have a short encoder delay or padding. Both encoders clamp PCM peaks without automatic normalization. Rendering uses a single offline context and has a 512 MiB estimated working-set budget covering the offline graph, used source audio, rendered channels, and encoding copies. Actual memory availability varies by browser and device.
+
+## Collaborator presence and diagnostics
+
+The sequencer uses a transient STOMP channel alongside project synchronization.
+A session joins the project presence roster, publishes workspace and selection
+changes, and sends pointer-only packets at most about 18 times per second.
+Notes and clips use stable IDs, and pointers use a tick plus a pitch or lane
+position. Each selection list is capped at 96 IDs. The browser renews its
+presence every 10 seconds. The server removes disconnected sessions and
+expires inactive sessions after about 30 seconds.
+
+To inspect synchronization, open an isolated project page with
+`?syncDiagnostics=1`, then run `jukeboxSyncDiagnostics()` in the browser console.
+For edit end-to-end measurements, enable diagnostics on both sender and receiver.
+The console summarizes the last 120 samples per metric with median, p95, maximum
+and count. Clock calibration uses round trips and reports estimated uncertainty.
+An animation-frame metric marks a rendering opportunity, while the canvas draw
+metric measures synchronous drawing. The transaction measurement covers the
+entire Spring service call, including validation and database commit. Body byte
+counts exclude STOMP and WebSocket framing. These figures stay in memory.
+
+Presence and the Spring simple broker are process-local. Deploy a single
+instance for a common roster and consistent message delivery. Multi-instance
+deployment would require shared messaging and shared presence leases. Presence
+reuses the existing membership checks on both publication and delivery, so the
+database read cost rises with the number of recipients. Profile that cost and
+verify the web service and database regions and internal connection settings in
+the Render dashboard before changing deployment configuration.

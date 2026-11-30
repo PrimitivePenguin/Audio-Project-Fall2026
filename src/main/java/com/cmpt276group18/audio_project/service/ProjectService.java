@@ -266,6 +266,11 @@ public class ProjectService {
         return projectRepository.saveAndFlush(project);
     }
 
+    public String presenceUsername(Integer userId) {
+        return userRepository.findById(userId).map(UserInfo::getUsername)
+                .filter(name -> !name.isBlank()).orElse("Collaborator");
+    }
+
     public String displayName(Integer userId) {
         return userRepository.findById(userId)
                 .map(user -> user.getUsername() != null && !user.getUsername().isBlank()

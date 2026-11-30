@@ -334,7 +334,7 @@ function createEditorHarness(pixelRatio = 1, options = {}) {
         'PianoRollEditor.js',
         'TrackOverview.js',
         'ArrangementEditor.js',
-        'ProjectCollabClient.js'
+        'SyncDiagnostics.js', 'ProjectCollabClient.js'
     ]) {
         vm.runInContext(fs.readFileSync(path.join(directory, file), 'utf8'), scope);
     }

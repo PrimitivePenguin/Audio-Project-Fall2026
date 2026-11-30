@@ -109,6 +109,7 @@ button:disabled { opacity: .45; cursor: default; }
 #pianoCanvas { position: sticky; top: 0; left: 0; display: block; touch-action: none; user-select: none; }
 .statusbar { display: flex; flex-wrap: wrap; gap: 4px 20px; align-items: center; padding: 6px 12px; background: var(--steel-100); border-top: 1px solid var(--border); font-size: 11px; }
 .statusbar p { margin: 0; }
+#collaborationStatus { color: var(--accent-steel); font-weight: 600; }
 #status { flex: 1 1 280px; }
 #compositionInfo { color: var(--steel-600); }
 .cursor-legend { display: inline-flex; align-items: center; gap: 5px; color: var(--steel-600); }
@@ -281,6 +282,7 @@ rect.is-pressed, path.is-pressed { fill: var(--accent); }
 #laneControls { position: sticky; top: 0; left: 0; width: 0; height: 0; z-index: 22; pointer-events: none; }
 .lane-control { position: absolute; width: 24px; height: 24px; padding: 0; pointer-events: auto; font-size: 13px; }
 .lane-mute { left: 8px; }
+.lane-duplicate { left: 38px; }
 .lane-delete { left: 68px; }
 .lane-mute[aria-pressed="true"] { background: var(--steel-300); }
 

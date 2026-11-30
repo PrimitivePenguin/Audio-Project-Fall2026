@@ -56,21 +56,18 @@ public class ProjectSyncController {
         }
 
         if ("REQUEST_STATE".equals(request.type())) {
-            Project project = projectService.findReadable(projectId, userId)
-                    .orElseThrow(() -> new ProjectAccessException("You do not have access to this project"));
+            Project project = projectService.findReadable(projectId, userId).orElse(null);
+            if (project == null) {
+                sendPrivate(userPrincipal, new ProjectSyncEvent(projectId, userId, null,
+                        request.clientId(), "ERROR", request.targetId(), null, null, null,
+                        null, "Project access unavailable", Instant.now().toEpochMilli()));
+                return;
+            }
+            boolean current = project.getVersion().equals(request.baseRevision());
             sendPrivate(userPrincipal, new ProjectSyncEvent(
-                    project.getId(),
-                    userId,
-                    projectService.displayName(userId),
-                    request.clientId(),
-                    "STATE_SNAPSHOT",
-                    project.getId().toString(),
-                    project.getVersion(),
-                    project.getName(),
-                    null,
-                    project.getProjectData(),
-                    null,
-                    Instant.now().toEpochMilli()));
+                    project.getId(), userId, null, request.clientId(), "STATE_SNAPSHOT",
+                    request.targetId(), project.getVersion(), project.getName(),
+                    null, current ? null : project.getProjectData(), null, Instant.now().toEpochMilli()));
             return;
         }
 

@@ -87,6 +87,33 @@ test('dashboard forms follow project roles, validate, cancel with Escape and sub
     assert.equal(calls[2][0], '/api/projects/VIEWER/leave');
 });
 
+test('dashboard MIDI download does not duplicate an existing extension', async () => {
+    const document = await page('Dashboard_ui.js', async (url) => {
+        if (url === '/api/current-user') return response({ authenticated: false });
+        if (url === '/api/projects') return response([{ id: 'song', role: 'OWNER', name: 'My Song.mid' }]);
+        if (url === '/api/projects/song') {
+            return response({
+                name: 'My Song.mid',
+                projectData: JSON.stringify({ stepCount: 16, ppq: 480, tracks: [], notes: [] })
+            });
+        }
+        throw new Error(`Unexpected request: ${url}`);
+    });
+    const links = [];
+    const createElement = document.createElement.bind(document);
+    document.createElement = (tagName) => {
+        const element = createElement(tagName);
+        if (tagName === 'a') {
+            element.click = () => {};
+            links.push(element);
+        }
+        return element;
+    };
+    const download = document.getElementById('projectList').children[0].children[1].children[1];
+    await download.onclick();
+    assert.equal(links[0].download, 'My Song.mid');
+});
+
 test('sharing distinguishes invite success from refresh failure and preserves role and removal request outcomes', async () => {
     let failRefresh = false;
     let failRole = true;

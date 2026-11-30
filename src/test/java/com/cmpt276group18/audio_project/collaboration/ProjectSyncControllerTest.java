@@ -88,9 +88,8 @@ class ProjectSyncControllerTest {
         Project project = mockProject(projectId, "Collab Track", 5L, "{\"notes\":[]}");
 
         when(projectService.findReadable(projectId, 42)).thenReturn(Optional.of(project));
-        when(projectService.displayName(42)).thenReturn("kmos");
 
-        ProjectSyncRequest req = mockRequest("client-1", "REQUEST_STATE", projectId.toString(), null, null, null);
+        ProjectSyncRequest req = mockRequest("client-1", "REQUEST_STATE", "state-1", null, null, null);
 
         controller.synchronize(projectId, req, principalFor(42));
 
@@ -100,6 +99,7 @@ class ProjectSyncControllerTest {
 
         ProjectSyncEvent sent = eventCaptor.getValue();
         assertEquals("STATE_SNAPSHOT", sent.type());
+        assertEquals("state-1", sent.targetId());
         assertEquals(5L, sent.revision());
         assertEquals("{\"notes\":[]}", sent.snapshot());
     }

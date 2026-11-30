@@ -155,6 +155,35 @@
             const limitedBytes = new Uint8Array(await (await AudioExporter.encode(limited, format)).arrayBuffer());
             check(difference(dryBytes, limitedBytes), `${format.toUpperCase()} contains the processed signal`);
         }
+        const liveEdit = fixture(600, 0.5);
+        const liveEngine = liveEdit.engine;
+        const originalClip = [...liveEngine.arrangement.clips.values()][0];
+        const rightLane = liveEngine.arrangement.addTrack('Right');
+        liveEngine.setChannelPan(liveEdit.lane, -1);
+        liveEngine.setChannelPan(rightLane.id, 1);
+        const editContext = new OfflineAudioContext(2, rate, rate);
+        // Supply deterministic clock readings while all signal processing runs in native Web Audio.
+        let editClock = 0;
+        const transportContext = new Proxy(editContext, {
+            get(target, key) {
+                if (key === 'currentTime') return editClock;
+                const value = Reflect.get(target, key, target);
+                return typeof value === 'function' ? value.bind(target) : value;
+            }
+        });
+        const RealContext = window.AudioContext;
+        window.AudioContext = function () { return transportContext; };
+        try { liveEngine.initContext(); } finally { window.AudioContext = RealContext; }
+        liveEngine.isPlaying = true;
+        liveEngine.scheduleStep(0, 0);
+        liveEngine.scheduleStep(1, 0.125);
+        editClock = 0.14;
+        liveEngine.arrangement.setClip({ ...originalClip, trackId: rightLane.id });
+        liveEngine.reconcileAudioClips(new Set([originalClip.id]));
+        const editSignal = await editContext.startRendering();
+        check(rms(editSignal, 0, 0.05, 0.10) > 0.04 && rms(editSignal, 1, 0.05, 0.10) < 0.001
+            && rms(editSignal, 1, 0.17, 0.24) > 0.04 && rms(editSignal, 0, 0.17, 0.24) < 0.001,
+            'native playback scheduling moves a sounding clip across lanes without a second onset');
         document.title = `PASS ${passed.length} JukeBox PCM checks`;
         result.textContent = passed.join('\n');
     } catch (error) {

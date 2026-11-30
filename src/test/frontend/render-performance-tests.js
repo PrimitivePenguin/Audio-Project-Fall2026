@@ -129,6 +129,68 @@ class Svg {
         assert.equal(svg.parts['.base'].children[0], paths[0]);
         assert.match(paths[0].attributes.transform, /translate/);
     });
+    // Fake 2D context: records every method call by name; property writes (lineWidth, ...) just store.
+    const recordingContext = (calls) => new Proxy({}, {
+        get: (object, key) => object[key] ?? ((...values) => calls.push([key, ...values])),
+        set: (object, key, value) => { object[key] = value; return true; },
+    });
+    await test('a null region (invalid view, outside the song, over budget) clears the canvas and draws nothing', async () => {
+        const { rasterizeEndpoint } = await load('rasterize_endpoint.js');
+        const calls = [];
+        const canvas = { width: 0, height: 0, getContext: () => recordingContext(calls) };
+        rasterizeEndpoint(canvas, { region: null, view: { width: 100, height: 50, offsetX: 0, offsetY: 0 }, args, ratio: 2 });
+        assert.equal(canvas.width, 200); assert.equal(canvas.height, 100);
+        assert.ok(calls.some((call) => call[0] === 'clearRect'));
+        assert.ok(!calls.some((call) => call[0] === 'stroke'));
+    });
+    await test('canvas contour with a worker: init transfers the canvas, paint sends plain state once per frame', async () => {
+        const frames = []; const posted = [];
+        global.window = { devicePixelRatio: 2 };
+        global.requestAnimationFrame = (callback) => { frames.push(callback); return frames.length; };
+        global.Worker = class {
+            constructor(url, options) { this.url = String(url); this.options = options; }
+            postMessage(message, transfer) { posted.push({ message, transfer }); }
+            terminate() { this.terminated = true; }
+        };
+        try {
+            const offscreen = { offscreen: true };
+            const canvas = { transferControlToOffscreen: () => offscreen,
+                getContext() { throw new Error('the page must not draw after transferring the canvas'); } };
+            const { createCanvasContour } = await load('canvas_overlay.js');
+            const renderer = createCanvasContour(canvas, { baseAlpha: 0.1, maxSamples: 123 });
+            assert.equal(posted.length, 1);
+            assert.deepEqual(posted[0].message, { type: 'init', canvas: offscreen, maxSamples: 123 });
+            assert.deepEqual(posted[0].transfer, [offscreen]);
+            renderer.build('pianoSpacer', args);
+            renderer.setView({ width: 900, height: 600, offsetX: 5, offsetY: 6, songSize: { width: 9000, height: 900 } });
+            renderer.setRects([{ x: 100, y: 50, width: 30, height: 22 }]);
+            assert.equal(frames.length, 1); frames.shift()();
+            assert.equal(posted.length, 2);
+            const paint = posted[1].message;
+            assert.equal(paint.type, 'paint');
+            assert.equal(paint.ratio, 2); assert.equal(paint.baseAlpha, 0.1);
+            assert.deepEqual(paint.songSize, { width: 9000, height: 900 });
+            assert.doesNotThrow(() => structuredClone(paint));   // postMessage can copy it
+            assert.ok(createCanvasContour({ getContext: () => recordingContext([]) }, { useWorker: false }));
+        } finally {
+            delete global.Worker;
+        }
+    });
+    await test('contour worker ignores paints before init, then builds and draws on its OffscreenCanvas', async () => {
+        global.self = {};   // contour_worker.js assigns self.onmessage when it is first imported
+        global.Path2D = class { moveTo() {} lineTo() {} bezierCurveTo() {} closePath() {} };
+        await load('contour_worker.js');
+        const calls = [];
+        const canvas = { width: 0, height: 0, getContext: () => recordingContext(calls) };
+        const paint = { type: 'paint', args, rects: [], ratio: 2, baseAlpha: 0.1,
+            view: { width: 900, height: 600, offsetX: 1000, offsetY: 100 }, songSize: { width: 50000, height: 2000 } };
+        self.onmessage({ data: paint });
+        assert.equal(calls.length, 0);
+        self.onmessage({ data: { type: 'init', canvas } });
+        self.onmessage({ data: paint });
+        assert.equal(canvas.width, 1800); assert.equal(canvas.height, 1200);
+        assert.ok(calls.some((call) => call[0] === 'stroke'));
+    });
     await test('interval rendering matches brute-force intersection for long tails, overlaps, pitches and arbitrary PPQ', () => {
         const h = createEditorHarness(); const Index = vm.runInContext('NoteRenderIndex', h.scope);
         for (const ppq of [7, 101, 480]) {

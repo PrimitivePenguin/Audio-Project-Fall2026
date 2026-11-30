@@ -1,5 +1,4 @@
-import { generatePerlin, getNoise } from "./perlin_gen.js";
-import { getViewBounds, checkInputs, planRegion, checkBudget, MAX_SAMPLES } from "./geometry.js"
+import { getViewBounds, planRegion, checkBudget, buildFromPlan, MAX_SAMPLES } from "./geometry.js"
 
 // A small LRU of overscanned, grid-aligned windows. No composition-sized allocation.
 // Global cell coordinates sample the same noise as the original whole-song field.
@@ -20,17 +19,17 @@ export class ContourRegionCache {
     // Returns a region { x, y, width, height, paths }, or null if the inputs are invalid,
     // the view is outside the song, or the region is over the cell budget.
     get(view, songSize, args) {
-        // 1. check whether inputs are valid (planRegion also checks songSize)
-        if (!checkInputs(view, args.res)) return null;
-
-        // 2. plan + budget
+        // 1. Validate + plan once. planRegion checks view, res and songSize; the plan is
+        // needed for the lookup below and reused for the build on a miss.
         const plan = planRegion(view, songSize, args.res);
         if (!plan || !checkBudget(plan, this.maxSamples)) return null;
+        const phase = args.phase ?? 0;
 
-        // 3. Verify whether stored settings is still up to date.
+        // 2. Verify whether stored settings is still up to date.
         // songSize is in the key: a region clamped to the old song end would be too short.
+        // phase is in the key: noise at another time gives different lines.
         const key = JSON.stringify([args.res, args.levels, args.scale, args.dampening, args.settings,
-            songSize.width, songSize.height]);
+            songSize.width, songSize.height, phase]);
         if (this.key !== key) {
             this.key = key;
             this.regions.length = 0;
@@ -49,17 +48,10 @@ export class ContourRegionCache {
             return region;
         }
 
-        // 4. Create Perlin noise
-        const field = Array.from({ length: plan.cols }, () => new Float64Array(plan.rows));
-        field.res = args.res;
-        field.offsetXCells = plan.offsetXCells;
-        field.offsetYCells = plan.offsetYCells;
+        // 3. Miss: build from the same plan (noise + contours, see geometry.js).
+        // A worker would call buildRegionGeometry instead, which plans for itself.
+        const region = buildFromPlan(plan, { ...args, phase }, this.buildPaths);
 
-        // settings.seed picks the noise; settings is in the key, so a new seed clears the cache.
-        generatePerlin(field, args.scale, args.dampening, 0, args.settings.height ?? 1, getNoise(args.settings.seed));
-
-        // 5. build contours
-        const region = { x: plan.x, y: plan.y, width: plan.width, height: plan.height, paths: this.buildPaths(field, args.levels, args.settings) };
         this.buildCount++;
         this.regions.push(region);
         

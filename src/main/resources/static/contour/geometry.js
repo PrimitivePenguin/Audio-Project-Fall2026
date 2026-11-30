@@ -1,8 +1,11 @@
+import { generatePerlin, getNoise } from "./perlin_gen.js";
+import { buildContourStrings } from "./contour.js";
+
 const MAX_VIEW_PX = 16384;
 const MIN_RES = 1;
 const MAX_SAMPLES = 500000;
 
-export { getViewBounds, checkInputs, planRegion, checkBudget, MAX_SAMPLES };
+export { getViewBounds, checkInputs, planRegion, checkBudget, allocateField, buildFromPlan, MAX_SAMPLES };
 
 function getViewBounds(view) {
     const left = view.offsetX;
@@ -71,7 +74,8 @@ function planRegion(view, songSize, res, marginX = 192, marginY = 192) {
         cols: cellsX + 1,
         rows: cellsY + 1,
         offsetXCells: leftCell,
-        offsetYCells: topCell
+        offsetYCells: topCell,
+        res: res
     };
 }
 
@@ -87,4 +91,49 @@ function checkBudget(plan, maxSamples = MAX_SAMPLES) {
     const samples = cols * rows;
 
     return Number.isSafeInteger(samples) && samples <= maxSamples;
+}
+
+
+// Creates the noise field for a plan: one Float64Array per column, plus the grid
+// spacing and global cell offset the noise and contour builders read.
+function allocateField(plan) {
+    const field = Array.from({ length: plan.cols }, () => new Float64Array(plan.rows));
+    field.res = plan.res;
+    field.offsetXCells = plan.offsetXCells;
+    field.offsetYCells = plan.offsetYCells;
+    return field;
+}
+
+// Entry point for callers with no plan yet (e.g. a worker): validates and plans,
+// then builds. Returns null for invalid input, a view outside the song, or over budget.
+// request: { view, songSize, res, levels, scale, dampening, settings,
+//            phase?, marginX?, marginY?, maxSamples? }
+// buildPaths defaults to SVG strings, which (unlike Path2D) can be sent with postMessage.
+export function buildRegionGeometry(request, buildPaths = buildContourStrings) {
+    const { view, songSize, res, marginX = 192, marginY = 192, maxSamples = MAX_SAMPLES } = request;
+
+    // 1-2. Validate + plan (planRegion runs checkInputs and checks songSize and margins)
+    const plan = planRegion(view, songSize, res, marginX, marginY);
+
+    // 3. Validate workload
+    if (!plan || !checkBudget(plan, maxSamples)) return null;
+
+    return buildFromPlan(plan, request, buildPaths);
+}
+
+// The work itself, for a plan that planRegion + checkBudget already accepted
+// (the cache calls this directly, so it doesn't validate a second time).
+// settings.seed picks the noise (default DEFAULT_SEED in perlin_gen.js).
+function buildFromPlan(plan, { levels, scale, dampening, settings = {}, phase = 0 }, buildPaths) {
+    // 4. Allocate numerical field
+    const field = allocateField(plan);
+
+    // 5-6. Fill it with seeded noise (one shared instance per seed)
+    generatePerlin(field, scale, dampening, phase, settings.height ?? 1, getNoise(settings.seed));
+
+    // 7. Build contour geometry, at the same res the region was planned with
+    const paths = buildPaths(field, levels, { ...settings, res: plan.res });
+
+    // 8. Return completed geometry
+    return { x: plan.x, y: plan.y, width: plan.width, height: plan.height, phase, paths };
 }

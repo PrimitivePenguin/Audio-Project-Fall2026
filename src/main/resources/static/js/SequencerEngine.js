@@ -79,7 +79,8 @@ class SequencerEngine {
         this.sequence = new NoteSequence(this.totalSteps);
         this.nextMidiImportId = 1;
         this.arrangement = new AudioArrangement();
-        this.clipSources = new Set();
+        this.clipSources = new Map();
+        this.clipWindows = [];
         this.clipPassEntry = true;
         this.pitchedVoices = new Set();
         this.stepEvents = [];
@@ -393,15 +394,17 @@ class SequencerEngine {
                 });
                 track.activeSources.clear();
             });
-            for (const source of this.clipSources) {
+            for (const [source, { gain }] of this.clipSources) {
                 try {
                     source.stop();
                 } catch (error) {
                     failures.push({error, phase: 'clip-stop'});
                 }
                 source.disconnect();
+                gain.disconnect();
             }
             this.clipSources.clear();
+            this.clipWindows.length = 0;
             try {
                 this.#restoreAutomatedParams();
                 this.#notifyTempo();
@@ -596,6 +599,41 @@ class SequencerEngine {
         this.applyChannelMix(id, state.mix);
         this.setLaneMuted(id, state.muted);
         for (const {key, points} of state.automation ?? []) this.setAutomation(id, key, points);
+    }
+
+    duplicateTrack(id) {
+        this.assertTrackDeletionStopped();
+        const audio = this.arrangement.tracks.has(id);
+        const source = this.arrangement.tracks.get(id) ?? this.sequence.tracks.find((track) => track.id === id);
+        if (!source) throw new Error('Track no longer exists.');
+        const lane = this.#laneDeletionState(id);
+        const name = `${source.name.slice(0, 123)} Copy`;
+        const trackId = `${audio ? 'audio' : 'track'}-${crypto.randomUUID()}`;
+        lane.index++;
+        lane.order.splice(lane.index, 0, trackId);
+        const record = audio ? {
+            track: { id: trackId, name, audio: true }, lane,
+            clips: [...this.arrangement.clips.values()].filter((clip) => clip.trackId === id)
+                .map((clip) => ({ ...clip, id: crypto.randomUUID(), trackId }))
+        } : {
+            track: { id: trackId, name, channel: source.channel, program: source.program },
+            index: this.sequence.tracks.indexOf(source) + 1, lane,
+            notes: this.sequence.notes.filter((note) => note.trackId === id).map((note, index) => ({
+                index: this.sequence.notes.length + index,
+                note: { ...note, id: crypto.randomUUID(), trackId, importId: null }
+            }))
+        };
+        if (!audio && this.sequence.tracks.length >= 255) throw new Error('The MIDI track limit is 255.');
+        if (audio) {
+            if (this.arrangement.tracks.size >= AudioArrangement.limits.tracks) throw new Error('The audio track limit is 64.');
+            if (this.arrangement.clips.size + record.clips.length > AudioArrangement.limits.clips) {
+                throw new Error('Duplicating this track would exceed the 4096 clip limit.');
+            }
+            this.restoreAudioTrack(record);
+        } else this.restoreMidiTrack(record);
+        // Materialize every slot, including previously unordered lanes.
+        this.arrangement.laneOrder = [...lane.order];
+        return record;
     }
 
     deleteMidiTrack(id) {
@@ -1023,47 +1061,123 @@ class SequencerEngine {
     }
 
     #scheduleAudioClips(stepIndex, time, fromTick) {
-        const held = this.clipPassEntry;
-        this.clipPassEntry = false;
-        if (!this.arrangement.clips.size) return;
         const sequence = this.sequence;
-        const firstTick = fromTick ?? sequence.stepToTick(stepIndex);
-        const endTick = sequence.stepToTick(stepIndex + 1);
-        const clips = this.arrangement.query(sequence, firstTick, endTick, held);
-        if (!clips.length) return;
         const map = AudioArrangement.timeMap(sequence);
         const stepSeconds = map.secondsAt(sequence.stepToTick(stepIndex));
-        const firstSeconds = map.secondsAt(firstTick);
-        const cutoff = map.secondsAt(sequence.stepToTick(this.schedulingEndStep));
-        const audioNow = this.audioContext.currentTime;
-        const runId = this.runId;
-        for (const {clip, startSeconds, endSeconds} of clips) {
-            if (this.runId !== runId) return;
-            const buffer = this.arrangement.assets.get(clip.assetId)?.buffer;
-            if (!buffer) continue;
-            const onset = Math.max(startSeconds, firstSeconds, stepSeconds + audioNow - time);
-            const duration = Math.min(endSeconds, cutoff) - onset;
-            if (duration <= 1e-9) continue;
-            let source;
-            try {
-                source = this.audioContext.createBufferSource();
-                source.buffer = buffer;
-                source.connect(this.laneOutput(clip.trackId));
-                this.clipSources.add(source);
-                source.onended = () => {
-                    this.clipSources.delete(source);
-                    source.disconnect();
-                };
-                source.start(Math.max(audioNow, time + onset - stepSeconds),
-                    clip.sourceOffsetSeconds + onset - startSeconds, duration);
-            } catch (error) {
-                if (source) {
-                    this.clipSources.delete(source);
-                    source.disconnect();
+        const first = fromTick ?? sequence.stepToTick(stepIndex);
+        const end = sequence.stepToTick(stepIndex + 1);
+        const window = {
+            first, end, firstSeconds: map.secondsAt(first), endTime: time + map.secondsAt(end) - stepSeconds,
+            offset: time - stepSeconds, cutoff: map.secondsAt(sequence.stepToTick(this.schedulingEndStep)),
+            held: this.clipPassEntry
+        };
+        this.clipPassEntry = false;
+        const now = this.audioContext.currentTime;
+        this.clipWindows = this.clipWindows.filter((entry) => entry.endTime > now);
+        this.clipWindows.push(window);
+        for (const { clip, startSeconds, endSeconds } of this.arrangement.query(sequence, first, end, window.held)) {
+            this.#scheduleClip(clip, startSeconds, endSeconds, window, false);
+        }
+    }
+
+    #scheduleClip(clip, startSeconds, endSeconds, window, fadeIn) {
+        const buffer = this.arrangement.assets.get(clip.assetId)?.buffer;
+        if (!buffer) return;
+        const now = this.audioContext.currentTime;
+        const onset = Math.max(startSeconds, window.firstSeconds, now - window.offset);
+        const duration = Math.min(endSeconds, window.cutoff) - onset;
+        if (duration <= 1e-9) return;
+        const when = Math.max(now, window.offset + onset);
+        let source;
+        let gain;
+        try {
+            source = this.audioContext.createBufferSource();
+            gain = this.audioContext.createGain();
+            gain.gain.value = 1;
+            source.buffer = buffer;
+            source.connect(gain);
+            gain.connect(this.laneOutput(clip.trackId));
+            if (fadeIn) {
+                gain.gain.setValueAtTime(0, when);
+                gain.gain.linearRampToValueAtTime(1, when + Math.min(0.008, duration / 2));
+            }
+            this.clipSources.set(source, { clipId: clip.id, when, until: when + duration, gain, retiring: false });
+            source.onended = () => {
+                this.clipSources.delete(source);
+                source.disconnect();
+                gain.disconnect();
+            };
+            source.start(when, clip.sourceOffsetSeconds + onset - startSeconds, duration);
+        } catch (error) {
+            this.clipSources.delete(source);
+            source?.disconnect();
+            gain?.disconnect();
+            this.#reportAudioError(error, { phase: 'clip-start', fatal: false });
+        }
+    }
+
+    // Revisit only affected clips in the current and already-queued windows. The
+    // next normal scheduler step owns everything beyond these windows.
+    reconcileAudioClips(ids) {
+        if (!this.isPlaying || !ids.size) return;
+        const now = this.audioContext.currentTime;
+        for (const [source, entry] of this.clipSources) {
+            if (!ids.has(entry.clipId) || entry.retiring || entry.until <= now) continue;
+            entry.retiring = true;
+            const fade = now > entry.when ? Math.min(0.008, entry.until - now) : 0;
+            if (fade) {
+                const param = entry.gain.gain;
+                if (typeof param.cancelAndHoldAtTime === 'function') param.cancelAndHoldAtTime(now);
+                else {
+                    param.cancelScheduledValues(now);
+                    param.setValueAtTime(param.value, now);
                 }
-                this.#reportAudioError(error, {phase: 'clip-start'});
+                param.linearRampToValueAtTime(0, now + fade);
+            }
+            source.stop(now + fade);
+            if (!fade) {
+                source.disconnect();
+                entry.gain.disconnect();
+                this.clipSources.delete(source);
             }
         }
+        const windows = this.clipWindows.filter((window) => window.endTime > now);
+        for (const id of ids) {
+            const clip = this.arrangement.clips.get(id);
+            if (!clip) continue;
+            const { startSeconds, endSeconds } = AudioArrangement.bounds(clip, this.sequence);
+            const scheduled = new Set();
+            for (const [index, window] of windows.entries()) {
+                if (clip.startTick >= window.end || (clip.startTick < window.first && index && !window.held)) continue;
+                // Multiple steps in one loop pass share the same audio-clock offset.
+                const pass = Math.round(window.offset * 1e7);
+                if (scheduled.has(pass) || endSeconds <= Math.max(window.firstSeconds, now - window.offset)) continue;
+                this.#scheduleClip(clip, startSeconds, endSeconds, window, true);
+                scheduled.add(pass);
+            }
+        }
+    }
+
+    canApplyLiveTimeline(sequence, loopStart, loopEnd) {
+        return sequence.ppq === this.sequence.ppq && sequence.stepCount === this.totalSteps &&
+            loopStart === this.loopStart && loopEnd === this.loopEnd &&
+            JSON.stringify(sequence.tempos) === JSON.stringify(this.sequence.tempos);
+    }
+
+    applyLiveTimeline(sequence, arrangement) {
+        const previous = this.arrangement;
+        const ids = new Set();
+        for (const id of new Set([...previous.clips.keys(), ...arrangement.clips.keys()])) {
+            const before = previous.clips.get(id);
+            const after = arrangement.clips.get(id);
+            if (JSON.stringify(before) !== JSON.stringify(after)) ids.add(id);
+        }
+        const midiTracksChanged = JSON.stringify(this.sequence.tracks) !== JSON.stringify(sequence.tracks);
+        this.sequence = sequence;
+        previous.replaceFrom(arrangement);
+        this.reconcileAudioClips(ids);
+        if (midiTracksChanged) this.#syncInstrumentTracks();
+        else this.#pruneLaneBuses();
     }
 
     #schedulePitchedNotes(stepIndex, time, fromTick = null) {
@@ -1356,10 +1470,20 @@ class SequencerEngine {
 
     restoreMix(state, replace = false) {
         if (replace) {
-            for (const track of this.arrangement.orderedTracks(this.sequence.tracks)) {
-                this.#mix.delete(track.id);
-                this.applyChannelMix(track.id, this.getChannelMix(track.id));
+            const entries = new Map((Array.isArray(state?.tracks) ? state.tracks : [])
+                .map((entry) => [entry?.trackId, entry]));
+            const tracks = this.arrangement.orderedTracks(this.sequence.tracks);
+            for (const [id, incoming] of [[MASTER_ID, state?.master], ...tracks.map(({ id }) => [id, entries.get(id)])]) {
+                const filterType = Object.hasOwn(FILTER_TYPES, incoming?.filterType) ? incoming.filterType : 'lowpass';
+                this.setChannelFilterType(id, filterType);
+                const current = this.getChannelMix(id);
+                for (const key of Object.keys(this.#specs)) {
+                    const value = Number.isFinite(incoming?.[key])
+                        ? incoming[key] : this.#defaultFor(id, key, { filterType });
+                    if (value !== current[key]) this.setChannelParam(id, key, value);
+                }
             }
+            return;
         }
         // Master always resets first, so loading a project without a master mix gives defaults.
         this.#mix.delete(MASTER_ID);

@@ -377,25 +377,25 @@ async function databaseHarness(data = savedData(), role = 'EDITOR', saveStatus =
         set(sliders('lead-stable')[0], .8);
         await engine.play(0);
         const [a, a2, b] = engine.audioContext.sources.filter((source) => source.buffer === buffer);
-        assert.equal(a.destination, a2.destination);
-        assert.notEqual(a.destination, b.destination);
-        assert.equal(a.destination.gain.value, .45);
-        assert.equal(b.destination.gain.value, 1);
-        assert.equal(b.destination.destination.destination.pan.value, .75);
+        assert.equal(a.destination.destination, a2.destination.destination);
+        assert.notEqual(a.destination.destination, b.destination.destination);
+        assert.equal(a.destination.destination.gain.value, .45);
+        assert.equal(b.destination.destination.gain.value, 1);
+        assert.equal(b.destination.destination.destination.destination.pan.value, .75);
         const mute = elements.laneControls.children.find((button) => button.getAttribute('aria-label') === 'Mute Audio A');
         mute.onclick();
-        const muteGain = a.destination.destination.destination.destination.gain;
+        const muteGain = a.destination.destination.destination.destination.destination.gain;
         assert.equal(muteGain.value, 0);
         set(sliders('audio-a')[0], .3);
         set(sliders('audio-a')[1], -.6);
-        assert.equal(a.destination.gain.value, .3);
-        assert.equal(a.destination.destination.destination.pan.value, -.6);
+        assert.equal(a.destination.destination.gain.value, .3);
+        assert.equal(a.destination.destination.destination.destination.pan.value, -.6);
         assert.equal(muteGain.value, 0);
-        assert.equal(b.destination.destination.destination.pan.value, .75);
+        assert.equal(b.destination.destination.destination.destination.pan.value, .75);
         mute.onclick();
         assert.equal(muteGain.value, 1);
-        assert.equal(a.destination.gain.value, .3);
-        assert.equal(a.destination.destination.destination.pan.value, -.6);
+        assert.equal(a.destination.destination.gain.value, .3);
+        assert.equal(a.destination.destination.destination.destination.pan.value, -.6);
         engine.stop();
         mute.onclick();
         await elements.saveProject.onclick();
@@ -504,6 +504,95 @@ async function databaseHarness(data = savedData(), role = 'EDITOR', saveStatus =
         assert.deepEqual([...filter.connections], [pan]);
         assert.equal(shaper.disconnected, true);
         assert.equal(limiter.disconnected, true);
+    });
+
+    await test('track duplication copies both types, adjacent order, mixer and independent contents through Undo and Redo', async () => {
+        const h = setup();
+        await h.ready;
+        const { engine, elements } = h;
+        const midi = engine.sequence.addMusicalTrack({ name: 'Lead', channel: 3, program: 40 });
+        const original = engine.sequence.addNote({ trackId: midi.id, midi: 64, ticks: 37, durationTicks: 110, noteOffVelocity: 51, importId: 'original-import' });
+        const lane = engine.arrangement.addTrack('Audio');
+        const buffer = { duration: 1 };
+        const assetId = 'a'.repeat(64);
+        engine.arrangement.assets.set(assetId, { id: assetId, duration: 1, name: 'Sample', buffer });
+        const first = engine.arrangement.createClip(assetId, lane.id, 15);
+        engine.arrangement.setClip({ ...first, sourceOffsetSeconds: 0.2, playDurationSeconds: 0.3 });
+        engine.arrangement.createClip(assetId, lane.id, 300);
+        engine.arrangement.laneOrder = ['piano', midi.id, lane.id];
+        engine.setChannelParam(midi.id, 'distMix', 0.4);
+        engine.setChannelParam(lane.id, 'limThreshold', -8);
+        engine.setLaneMuted(lane.id, true);
+        const points = [{ tick: 17, value: 0.25 }];
+        engine.setAutomation(lane.id, 'pan', points);
+        h.readyEvents[0].detail.editor.setWorkspace('tracks', null);
+        h.readyEvents[0].detail.editor.refresh();
+        const duplicate = (name) => elements.laneControls.children.find((button) =>
+            button.getAttribute('aria-label') === `Duplicate track ${name}`).onclick();
+        duplicate('Lead');
+        const copiedMidi = engine.sequence.tracks.find((track) => track.name === 'Lead Copy');
+        const copiedNote = engine.sequence.notes.find((note) => note.trackId === copiedMidi.id);
+        assert.notEqual(copiedNote.id, original.id);
+        assert.equal(copiedNote.importId, null);
+        assert.equal(copiedNote.noteOffVelocity, 51);
+        assert.equal(copiedMidi.program, 40);
+        assert.equal(copiedMidi.channel, 3);
+        assert.equal(engine.getChannelMix(copiedMidi.id).distMix, 0.4);
+        duplicate('Audio');
+        const copiedLane = [...engine.arrangement.tracks.values()].find((track) => track.name === 'Audio Copy');
+        const clips = [...engine.arrangement.clips.values()].filter((clip) => clip.trackId === copiedLane.id);
+        assert.equal(clips.length, 2);
+        assert.notEqual(clips[0].id, first.id);
+        assert.equal(clips[0].sourceOffsetSeconds, 0.2);
+        assert.equal(clips[0].assetId, first.assetId);
+        assert.equal(engine.arrangement.assets.get(assetId).buffer, buffer);
+        assert.equal(engine.getChannelMix(copiedLane.id).limThreshold, -8);
+        assert.equal(engine.mutedLanes.has(copiedLane.id), true);
+        assert.equal(engine.getAutomation(copiedLane.id, 'pan')[0].value, 0.25);
+        assert.deepEqual(Array.from(engine.arrangement.orderedTracks(engine.sequence.tracks), ({ id }) => id),
+            ['piano', midi.id, copiedMidi.id, lane.id, copiedLane.id]);
+        elements.undoNotes.onclick();
+        assert.equal(engine.arrangement.tracks.has(copiedLane.id), false);
+        elements.redoNotes.onclick();
+        assert.equal(engine.arrangement.clips.get(clips[0].id).trackId, copiedLane.id);
+        engine.arrangement.setClip({ ...clips[0], startTick: 50 });
+        assert.equal(engine.arrangement.clips.get(first.id).startTick, 15);
+        const snapshot = JSON.parse(JSON.stringify({
+            ...engine.sequence.toJSON(), arrangement: engine.arrangement.toJSON(),
+            loopStart: 0, loopEnd: 16, mutedLanes: [lane.id, copiedLane.id],
+            instruments: { version: 1, mixer: engine.snapshotMix(), automation: engine.snapshotAutomation() }
+        }));
+        const { h: reopened } = await databaseHarness(snapshot, 'VIEWER');
+        assert.equal(reopened.engine.sequence.notes.find((note) => note.id === copiedNote.id).trackId, copiedMidi.id);
+        assert.equal(reopened.engine.arrangement.clips.get(clips[0].id).startTick, 50);
+        assert.equal(reopened.engine.getChannelMix(copiedLane.id).limThreshold, -8);
+        assert.equal(reopened.engine.getAutomation(copiedLane.id, 'pan')[0].value, 0.25);
+        reopened.readyEvents[0].detail.editor.setWorkspace('tracks', null);
+        const viewerButton = reopened.elements.laneControls.children.find((button) =>
+            button.getAttribute('aria-label') === 'Duplicate track Audio');
+        assert.equal(viewerButton.disabled, true);
+        viewerButton.onclick();
+        assert.equal(reopened.engine.arrangement.tracks.size, 2);
+    });
+
+    await test('track duplication checks lane and clip limits before inserting anything', async () => {
+        const h = setup();
+        await h.ready;
+        const { engine } = h;
+        const audio = engine.arrangement.addTrack();
+        const assetId = 'f'.repeat(64);
+        engine.arrangement.assets.set(assetId, { id: assetId, name: 'Sample', duration: 1 });
+        for (let i = 0; i < 4096; i++) engine.arrangement.createClip(assetId, audio.id, 0);
+        assert.throws(() => engine.duplicateTrack(audio.id), /4096/);
+        assert.equal(engine.arrangement.tracks.size, 1);
+        assert.equal(engine.arrangement.clips.size, 4096);
+        engine.arrangement.clips.clear();
+        for (let i = 1; i < 64; i++) engine.arrangement.addTrack();
+        assert.throws(() => engine.duplicateTrack(audio.id), /64/);
+        assert.equal(engine.arrangement.tracks.size, 64);
+        for (let i = 1; i < 255; i++) engine.sequence.addMusicalTrack();
+        assert.throws(() => engine.duplicateTrack('piano'), /255/);
+        assert.equal(engine.sequence.tracks.length, 255);
     });
 
     await test('audio lane deletion confirms clips, preserves rack assets, and restores order and mix in one Undo', async () => {

@@ -25,14 +25,20 @@ function createTrackUI(editorState, actions) {
             engine.sequence.tracks[0]?.name ?? 'Piano';
     }
 
-    function canDeleteTrack(track) {
+    function canEditWholeTrack() {
         return editorState.databaseProject?.role !== 'VIEWER' && !editorState.isStartingPlayback && !engine.isPlaying &&
-            !engine.isPaused && !engine.startPromise && !editorState.trackGesture && !editorState.arrangement.deletingAsset &&
-            (track.audio || engine.sequence.tracks.length > 1);
+            !engine.isPaused && !engine.startPromise && !editorState.trackGesture && !editorState.arrangement.deletingAsset;
+    }
+
+    function canDeleteTrack(track) {
+        return canEditWholeTrack() && (track.audio || engine.sequence.tracks.length > 1);
     }
 
     function updateTrackActions() {
-        for (const { track, remove } of editorState.laneButtons.values()) remove.disabled = !canDeleteTrack(track);
+        for (const { track, remove, duplicate } of editorState.laneButtons.values()) {
+            remove.disabled = !canDeleteTrack(track);
+            duplicate.disabled = !canEditWholeTrack();
+        }
     }
 
     function syncTrackControls() {
@@ -202,19 +208,29 @@ function createTrackUI(editorState, actions) {
                 remove.className = 'lane-control lane-delete';
                 remove.textContent = '🗑';
                 remove.onclick = () => actions.runEditorAction(() => requestTrackDeletion(track.id));
-                for (const button of [mute, remove]) {
+                const duplicate = document.createElement('button');
+                duplicate.type = 'button';
+                duplicate.className = 'lane-control lane-duplicate';
+                duplicate.textContent = '⧉';
+                duplicate.onclick = () => actions.runEditorAction(() => {
+                    if (canEditWholeTrack()) actions.duplicateTrack(track.id);
+                });
+                for (const button of [mute, duplicate, remove]) {
                     button.addEventListener('pointerdown', (event) => event.stopPropagation());
                 }
-                controls = { track, mute, remove };
+                controls = { track, mute, duplicate, remove };
                 editorState.laneButtons.set(track.id, controls);
-                laneControls.append(mute, remove);
+                laneControls.append(mute, duplicate, remove);
             }
-            const { mute, remove } = controls;
+            const { mute, duplicate, remove } = controls;
             controls.track = track;
             const muted = engine.mutedLanes.has(track.id);
             mute.disabled = editorState.databaseProject?.role === 'VIEWER';
             remove.disabled = !canDeleteTrack(track);
-            mute.style.top = remove.style.top = `${top}px`;
+            duplicate.disabled = !canEditWholeTrack();
+            duplicate.title = `Duplicate track ${track.name}`;
+            duplicate.setAttribute('aria-label', duplicate.title);
+            mute.style.top = duplicate.style.top = remove.style.top = `${top}px`;
             const label = `Mute ${track.name}`;
             if (mute.getAttribute('aria-label') !== label) mute.setAttribute('aria-label', label);
             if (mute.getAttribute('aria-pressed') !== String(muted)) {
@@ -227,9 +243,10 @@ function createTrackUI(editorState, actions) {
             remove.title = !track.audio && engine.sequence.tracks.length <= 1
                 ? 'The last MIDI track is protected.' : deleteLabel;
         }
-        for (const [id, { mute, remove }] of editorState.laneButtons) {
+        for (const [id, { mute, duplicate, remove }] of editorState.laneButtons) {
             if (kept.has(id)) continue;
             mute.remove();
+            duplicate.remove();
             remove.remove();
             editorState.laneButtons.delete(id);
         }

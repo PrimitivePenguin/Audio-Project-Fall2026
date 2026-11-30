@@ -100,12 +100,15 @@ document.addEventListener('DOMContentLoaded', async () => {
                     const url = URL.createObjectURL(blob);
                     const a = document.createElement('a');
                     a.href = url;
-                    a.download = `${project.name}.mid`;
+                    const base = project.name
+                        .replace(/[<>:"/\\|?*\x00-\x1f]/g, '_')
+                        .trim().replace(/\.(mid|midi)$/i, '').replace(/[. ]+$/, '') || 'JukeBox Song';
+                    a.download = `${base}.mid`;
                     document.body.appendChild(a);
                     a.click();
                     document.body.removeChild(a);
                     URL.revokeObjectURL(url);
-                    showStatus(`Downloaded "${project.name}.mid".`);
+                    showStatus(`Downloaded "${a.download}".`);
                 } catch (err) {
                     showStatus(`Export error: ${err.message}`);
                 }

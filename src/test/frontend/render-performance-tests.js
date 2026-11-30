@@ -154,14 +154,17 @@ class Svg {
         transferToImageBitmap() { return new FakeImage(this.width, this.height); }
         close() { this.closed = true; }
     }
-    async function workerContour(options = {}) {
+    async function workerContour(options = {}, { failStart = false } = {}) {
         const frames = []; const posted = [];
         global.window = { devicePixelRatio: 2 };
         global.requestAnimationFrame = (callback) => { frames.push(callback); return frames.length; };
         global.OffscreenCanvas = FakeImage;
         let instance = null;
         global.Worker = class {
-            constructor(url, workerOptions) { this.url = String(url); this.options = workerOptions; instance = this; }
+            constructor(url, workerOptions) {
+                if (failStart) throw new Error('Worker blocked');
+                this.url = String(url); this.options = workerOptions; instance = this;
+            }
             postMessage(message, transfer) { posted.push({ message, transfer }); }
             terminate() { this.terminated = true; }
         };
@@ -202,7 +205,7 @@ class Svg {
             assert.equal(w.renderer.stats.renders, 2, 'scrolling inside the region makes no new images');
         } finally { w.done(); }
     });
-    await test('prefetch: near the region edge one build is sent (once per region); its bitmaps are adopted and the old images closed', async () => {
+    await test('prefetch: one build per region; recent bitmaps are retained and duplicate replies closed', async () => {
         const w = await workerContour({ buildIntervalMs: 1 });
         try {
             w.renderer.build('pianoSpacer', args);
@@ -227,7 +230,7 @@ class Svg {
             await sleep(5);                                              // the 1 ms interval may not have passed yet
             assert.equal(w.builds().length, 2, 'the new region gets its own prefetch');
             const third = w.reply(w.builds()[1]);
-            assert.ok(reply.base.closed && reply.hi.closed, 'replaced bitmaps are closed');
+            assert.ok(!reply.base.closed && !reply.hi.closed, 'recent bitmaps remain available for reverse scrolling');
             assert.ok(!third.base.closed);
         } finally { w.done(); }
     });
@@ -253,16 +256,45 @@ class Svg {
             assert.equal(w.renderer.stats.buildInFlight, false, 'the real jobId freed the slot');
         } finally { w.done(); }
     });
-    await test('a view that leaves the cached region completely is built once on the main thread', async () => {
-        const w = await workerContour();
+    await test('rapid disjoint scrolling stays off the main thread and catches up to the final viewport', async () => {
+        const w = await workerContour({ buildIntervalMs: 1 });
         try {
             w.renderer.build('pianoSpacer', args);
             w.view(1500); w.frame();
+            w.calls.length = 0;
             w.view(40000); w.frame();
-            assert.equal(w.renderer.stats.renders, 4, 'jump: one main-thread build');
-            assert.ok(w.renderer.stats.region.x > 39000);
-            w.view(40020); w.frame();
-            assert.equal(w.renderer.stats.renders, 4);
+            const first = w.builds()[0];
+            assert.ok(w.calls.some((call) => call[0] === 'clearRect'));
+            assert.ok(!w.calls.some((call) => call[0] === 'drawImage'), 'a fully offscreen image is not submitted to the canvas');
+            for (let i = 0; i < 100; i++) { w.view(5000 + i * 700); w.frame(); }
+            assert.equal(w.builds().length, 1, 'at most one job is in flight');
+            assert.equal(w.renderer.stats.mainThreadBuilds, 1, 'only the initial build runs on the page');
+            assert.equal(w.renderer.stats.renders, 2, 'no new images rendered on the page during 101 jumps');
+            const stale = w.reply(first);
+            assert.ok(!w.drewImage(stale.base), 'an offscreen result never replaces the visible region');
+            w.frame(); await sleep(5);
+            assert.equal(w.builds().length, 2, 'one follow-up, even without another scroll event');
+            const latest = w.builds()[1];
+            assert.equal(latest.view.offsetX, 74300, 'intermediate positions are skipped');
+            const ready = w.reply(latest); w.frame();
+            assert.ok(w.drewImage(ready.base));
+            assert.ok(ready.region.x <= 74300 && ready.region.x + ready.region.width >= 75200);
+            assert.equal(w.renderer.stats.mainThreadBuilds, 1);
+        } finally { w.done(); }
+    });
+    await test('a partially useful worker reply paints immediately and schedules the remaining view without another scroll', async () => {
+        const w = await workerContour({ buildIntervalMs: 1 });
+        try {
+            w.renderer.build('pianoSpacer', args); w.view(1500); w.frame();
+            w.view(40000); w.frame();
+            const first = w.builds()[0];
+            w.view(41500); w.frame();
+            const partial = w.reply(first); w.frame(); await sleep(5);
+            assert.ok(w.drewImage(partial.base), 'useful overlap is displayed');
+            assert.equal(w.builds().length, 2, 'partial coverage still requests the latest missing area');
+            const complete = w.reply(w.builds()[1]); w.frame();
+            assert.ok(complete.region.x <= 41500 && complete.region.x + complete.region.width >= 42400);
+            assert.equal(w.renderer.stats.mainThreadBuilds, 1);
         } finally { w.done(); }
     });
     await test('worker build slot: a request that is not due yet is sent by one wakeup timer', async () => {
@@ -281,20 +313,143 @@ class Svg {
             assert.equal(w.builds()[1].view.offsetX, region.x + region.width - 950);
         } finally { w.done(); }
     });
-    await test('worker build slot: a worker error frees the slot and allows a new request', async () => {
+    await test('worker failure terminates it and repaints the current view through fallback without more scrolling', async () => {
         const w = await workerContour({ buildIntervalMs: 1 });
         const warn = console.warn; console.warn = () => {};
         try {
             w.renderer.build('pianoSpacer', args);
             w.view(1500); w.frame();
-            const region = w.renderer.stats.region;
-            w.view(region.x + region.width - 960); w.frame();
+            w.view(40000); w.frame();
             w.worker().onerror({ message: 'boom' });
+            w.frame();
             assert.equal(w.renderer.stats.buildInFlight, false);
-            await sleep(5);
-            w.view(region.x + region.width - 955); w.frame();
-            assert.equal(w.builds().length, 2);
+            assert.equal(w.renderer.stats.worker, false);
+            assert.equal(w.worker().terminated, true);
+            assert.equal(w.renderer.stats.mainThreadBuilds, 2);
+            assert.ok(w.renderer.stats.region.x > 39000);
         } finally { console.warn = warn; w.done(); }
+    });
+    await test('directional prefetch expands ahead of motion, keeps the actual view, and respects the sample budget', async () => {
+        const { planRegion, checkBudget } = await load('geometry.js');
+        for (const [destination, maxSamples] of [[40000, 500000], [1000, 500000], [40000, 14000]]) {
+            const w = await workerContour({ maxSamples });
+            try {
+                w.renderer.build('pianoSpacer', args); w.view(1500); w.frame();
+                w.view(destination); w.frame();
+                const build = w.builds()[0];
+                assert.ok(build.view.width > 900 && build.view.width <= 900 + 768);
+                assert.ok(build.view.offsetX <= destination);
+                assert.ok(build.view.offsetX + build.view.width >= destination + 900);
+                if (destination > 1500) assert.equal(build.view.offsetX, destination, 'look ahead to the right');
+                else assert.equal(build.view.offsetX + build.view.width, destination + 900, 'look ahead to the left');
+                assert.ok(checkBudget(planRegion(build.view, build.songSize, args.res), maxSamples));
+            } finally { w.done(); }
+        }
+    });
+    await test('a transient invalid scroll position cannot poison prediction for the next valid view', async () => {
+        const w = await workerContour();
+        try {
+            w.renderer.build('pianoSpacer', args); w.view(1500); w.frame();
+            w.view(NaN); w.view(40000); w.frame();
+            const build = w.builds()[0];
+            assert.equal(build.view.offsetX, 40000);
+            assert.equal(build.view.width, 900, 'invalid velocity falls back to the actual viewport');
+            w.reply(build); w.frame();
+            assert.equal(w.renderer.stats.mainThreadBuilds, 1);
+        } finally { w.done(); }
+    });
+    await test('reverse scrolling reuses the previous region and an obsolete reply cannot replace it', async () => {
+        const w = await workerContour({ buildIntervalMs: 1 });
+        try {
+            w.renderer.build('pianoSpacer', args); w.view(1500); w.frame();
+            const first = w.renderer.stats.region;
+            w.view(40000); w.frame();
+            const distant = w.reply(w.builds()[0]); w.frame();
+            w.view(1500); w.frame();
+            assert.deepEqual(w.renderer.stats.region, first);
+            assert.ok(w.renderer.stats.cacheHits > 0);
+            assert.equal(w.renderer.stats.mainThreadBuilds, 1);
+            // Returning to the cached center cancels an outstanding desire to fill
+            // an intermediate location; late work cannot displace better coverage.
+            w.view(70000); w.frame(); await sleep(5);
+            const pending = w.builds().at(-1);
+            w.view(1500); w.frame();
+            const stale = w.reply(pending); w.frame();
+            assert.ok(!w.drewImage(stale.base), 'a late result is retained only if the cache has room');
+            assert.deepEqual(w.renderer.stats.region, first);
+            assert.ok(w.renderer.stats.cacheEntries <= 3 && w.renderer.stats.cachePixels <= 2 * 4096 * 4096);
+        } finally { w.done(); }
+    });
+    await test('stopping at either song edge settles without a continuous prefetch loop', async () => {
+        const w = await workerContour({ buildIntervalMs: 1 });
+        try {
+            w.renderer.build('pianoSpacer', args); w.view(1500); w.frame();
+            for (const x of [89100, 0]) {
+                w.view(x); w.frame(); await sleep(5);
+                w.reply(w.builds().at(-1)); w.frame();
+                const count = w.builds().length;
+                for (let i = 0; i < 10; i++) { w.renderer.paint(); w.frame(); }
+                await sleep(5);
+                assert.equal(w.builds().length, count);
+                assert.equal(w.renderer.stats.buildInFlight, false);
+            }
+        } finally { w.done(); }
+    });
+    await test('timeout, empty reply, malformed region, message failure and posting failure recover without a scroll event', async () => {
+        const warn = console.warn; console.warn = () => {};
+        try {
+            for (const failure of ['timeout', 'empty', 'malformed', 'message', 'post']) {
+                const w = await workerContour({ workerTimeoutMs: 30 });
+                try {
+                    w.renderer.build('pianoSpacer', args); w.view(1500); w.frame();
+                    if (failure === 'post') w.worker().postMessage = () => { throw new Error('Cannot post'); };
+                    w.view(40000); w.frame();
+                    if (failure === 'timeout') await sleep(60);
+                    if (failure === 'empty') w.reply(w.builds()[0], { region: null, base: null, hi: null });
+                    if (failure === 'malformed') w.reply(w.builds()[0], { region: { x: NaN, y: 0, width: 10, height: 10 } });
+                    if (failure === 'message') w.worker().onmessageerror();
+                    w.frame();
+                    assert.equal(w.renderer.stats.worker, false, failure);
+                    assert.equal(w.renderer.stats.buildInFlight, false, failure);
+                    assert.equal(w.renderer.stats.mainThreadBuilds, 2, failure);
+                    assert.equal(w.renderer.stats.fallbacks, 1, failure);
+                    assert.ok(w.renderer.stats.region.x > 39000, failure);
+                    if (failure !== 'post') {
+                        const late = w.reply(w.builds()[0]);
+                        assert.ok(late.base.closed && late.hi.closed, 'late completion is disposed after fallback');
+                    }
+                } finally { w.done(); }
+            }
+        } finally { console.warn = warn; }
+    });
+    await test('a blocked worker constructor leaves a working synchronous renderer', async () => {
+        const warn = console.warn; console.warn = () => {};
+        const w = await workerContour({}, { failStart: true });
+        try {
+            w.renderer.build('pianoSpacer', args); w.view(1500); w.frame();
+            w.view(40000); w.frame();
+            assert.equal(w.renderer.stats.worker, false);
+            assert.equal(w.renderer.stats.mainThreadBuilds, 2);
+            assert.equal(w.builds().length, 0);
+        } finally { w.done(); console.warn = warn; }
+    });
+    await test('destroy closes retained bitmaps, ignores late replies, and prevents queued paints from rebuilding', async () => {
+        const w = await workerContour({ buildIntervalMs: 1 });
+        try {
+            w.renderer.build('pianoSpacer', args); w.view(1500); w.frame();
+            w.view(40000); w.frame();
+            const ready = w.reply(w.builds()[0]); w.frame();
+            w.view(70000); w.frame(); await sleep(5);
+            const pending = w.builds().at(-1);
+            w.renderer.paint();
+            w.renderer.destroy();
+            assert.ok(ready.base.closed && ready.hi.closed);
+            const late = w.reply(pending); w.frame();
+            assert.ok(late.base.closed && late.hi.closed);
+            assert.equal(w.renderer.stats.cacheEntries, 0);
+            assert.equal(w.renderer.stats.mainThreadBuilds, 1);
+            assert.equal(w.renderer.stats.buildInFlight, false);
+        } finally { w.done(); }
     });
     await test('without a worker the image cache still works, rebuilding on the page when the view leaves the region', async () => {
         const w = await workerContour({ useWorker: false });
@@ -344,6 +499,37 @@ class Svg {
         };
         return { images, createCanvas };
     }
+    await test('image LRU evicts by recency and total pixel cost, and clears incompatible settings', async () => {
+        const { createRegionRasterizer } = await load('rasterize_endpoint.js');
+        const rasterizer = createRegionRasterizer({ capacity: 3, maxCachePixels: 600 });
+        const add = (x, key = 'k') => {
+            const entry = { key, region: { x, y: 0, width: 10, height: 10 }, ratio: 1,
+                base: new FakeImage(10, 10), hi: new FakeImage(10, 10) };
+            rasterizer.adopt(entry);
+            return entry;
+        };
+        const a = add(0), b = add(100), c = add(200);
+        assert.equal(rasterizer.cachePixels, 600, 'both layers count against the budget');
+        rasterizer.select('k', { left: 0, right: 10, top: 0, bottom: 10 });
+        const d = add(300);
+        assert.ok(b.base.closed && b.hi.closed, 'the least recently used region is evicted');
+        assert.ok(!a.base.closed && !c.base.closed && !d.base.closed);
+        assert.equal(rasterizer.cacheEntries, 3);
+        const changed = add(400, 'new-style');
+        assert.ok(a.base.closed && c.base.closed && d.base.closed, 'incompatible cached regions are all released');
+        rasterizer.clear();
+        assert.ok(changed.base.closed && changed.hi.closed);
+        assert.equal(rasterizer.cachePixels, 0);
+
+        const tight = createRegionRasterizer({ capacity: 3, maxCachePixels: 250 });
+        tight.adopt({ ...a, base: new FakeImage(10, 10), hi: new FakeImage(10, 10) });
+        const first = tight.entry;
+        tight.adopt({ ...b, base: new FakeImage(10, 10), hi: new FakeImage(10, 10) });
+        assert.equal(tight.cacheEntries, 1, 'pixel budget can evict before the entry limit');
+        assert.equal(tight.cachePixels, 200);
+        assert.ok(first.base.closed && first.hi.closed);
+        tight.clear();
+    });
     await test('image cache: scrolling inside a region copies the cached image instead of stroking again', async () => {
         const { createRegionRasterizer } = await load('rasterize_endpoint.js');
         const { ContourRegionCache } = await load('region_cache.js');

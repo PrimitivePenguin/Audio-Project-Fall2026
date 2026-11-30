@@ -485,10 +485,13 @@ function createProjectUI(editorState, actions) {
                 const url = URL.createObjectURL(new Blob([result.bytes], { type: 'audio/midi' }));
                 const link = document.createElement('a');
                 link.href = url;
-                link.download = 'jukebox.mid';
+                const base = (editorState.databaseProject?.name || engine.sequence.name || 'JukeBox Song')
+                    .replace(/[<>:"/\\|?*\x00-\x1f]/g, '_')
+                    .trim().replace(/\.(mid|midi)$/i, '').replace(/[. ]+$/, '') || 'JukeBox Song';
+                link.download = `${base}.mid`;
                 link.click();
                 setTimeout(() => URL.revokeObjectURL(url), 1000);
-                actions.showStatus(`Exported full composition. ${result.warnings.join(' ')}`);
+                actions.showStatus(`Exported "${link.download}". ${result.warnings.join(' ')}`);
             } catch (error) {
                 actions.showStatus(`Export failed: ${error.message}`);
             }

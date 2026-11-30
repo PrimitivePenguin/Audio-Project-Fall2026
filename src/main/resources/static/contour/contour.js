@@ -78,15 +78,15 @@ const CASES = [[], [["c","d"]], [["b","c"]], [["b","d"]],
                [["b","d"]], [["b","c"]], [["c","d"]], []];
 
 // INPUT:  side: "a" | "b" | "c" | "d", i, j: cell indices
-// OUTPUT: edge ID string: "h:i:j" (horizontal edge) or "v:i:j" (vertical edge)
+// OUTPUT: edge ID: 2 * ( i * rows + j), + 1 if vertical edge
 // ACTION: names the grid edge a point sits on, so both cells sharing
 //         that edge produce the same ID
-function edgeId(side, i, j) {
+function edgeId(side, i, j, rows) {
     switch (side) {
-        case "a": return `h:${i}:${j}`;     // top    = horizontal edge at row j
-        case "b": return `v:${i + 1}:${j}`; // right  = vertical edge at column i+1
-        case "c": return `h:${i}:${j + 1}`; // bottom = horizontal edge at row j+1
-        case "d": return `v:${i}:${j}`;     // left   = vertical edge at column i
+        case "a": return 2 * (i * rows + j);           // top    = horizontal edge at row j
+        case "b": return 2 * ((i + 1) * rows + j) + 1; // right  = vertical edge at column i+1
+        case "c": return 2 * (i * rows + j + 1);       // bottom = horizontal edge at row j+1
+        case "d": return 2 * (i * rows + j) + 1;       // left   = vertical edge at column i
     }
 }
 
@@ -116,7 +116,7 @@ function buildAllSegments(field, nLevels, minVal, step) {
             for (let k = kStart; k <= kEnd; k++) {
                 const state = getState(v0, v1, v2, v3, minVal + k * step);
                 for (const [s1, s2] of CASES[state]) {
-                    segsByLevel[k].push([edgeId(s1, i, j), edgeId(s2, i, j)]);
+                    segsByLevel[k].push([edgeId(s1, i, j, rows), edgeId(s2, i, j, rows)]);
                 }
             }
         }
@@ -127,38 +127,55 @@ function buildAllSegments(field, nLevels, minVal, step) {
 
 // ===================== 4. STITCH THE EDGES TOGETHER INTO A SHAPE =====================
 
+// Neighbor tables
+let neighborIds = new Int32Array(0); // two slots per edgeID
+let neighborCount = new Uint8Array(0); // 0, 1, or 2
+let visited = new Uint8Array(0); // 1 already in a chain
+
 // INPUT:  segs: array of [edgeIdA, edgeIdB] pairs (one level)
 // OUTPUT: chains: array of { ids: edgeId[] (in order), closed: boolean }
 // ACTION: builds a neighbour map, walks open lines from their dead ends
 //         first, then walks the remaining closed loops
 function stitch(segs) {
-    // 1. Build adjacency map: edge ID -> neighbouring edge IDs (at most 2)
-    const adjacency = new Map();
+    // 1. Build neighbor table: edge ID -> neighbouring edge IDs (at most 2) + every other ID seen
+    let maxId = -1;
+    for (const [a, b] of segs) maxId = Math.max(maxId, a, b);
+    if (neighborCount.length <= maxId) {          // grow only when needed
+        neighborIds = new Int32Array(2 * (maxId + 1));
+        neighborCount = new Uint8Array(maxId + 1);
+        visited = new Uint8Array(maxId + 1);
+    }
+    const order = [];                              // = the Map's insertion order
     for (const [a, b] of segs) {
-        if (!adjacency.has(a)) adjacency.set(a, []);
-        if (!adjacency.has(b)) adjacency.set(b, []);
-        adjacency.get(a).push(b);
-        adjacency.get(b).push(a);
+        if (neighborCount[a] === 2 || neighborCount[b] === 2) {
+            for (const id of order) neighborCount[id] = 0;   // leave the tables clean for the next call
+            throw new Error("stitch: an edge has more than two segments");
+        }
+        if (neighborCount[a] === 0) order.push(a);
+        if (neighborCount[b] === 0) order.push(b);
+        neighborIds[2 * a + neighborCount[a]++] = b;
+        neighborIds[2 * b + neighborCount[b]++] = a;
     }
 
 
     // 2. Walk from a starting point until there is no unvisited neighbour
-    const visited = new Set();
-
     function traverse(start) {
         const ids = [start];
         let current = start;
-        visited.add(start);
+        visited[start] = 1;
 
         while (true) {
-            const next = adjacency.get(current).find(n => !visited.has(n));
-            if (next === undefined) break; // no unvisited neighbour left
+            const first = neighborIds[2 * current];
+            const second = neighborIds[2 *  current + 1];
+            const next = !visited[first] ? first : neighborCount[current] === 2 && !visited[second] ? second : -1;
+            // no unvisited neighbor left
+            if (next === -1) break;
             ids.push(next);
-            visited.add(next);
+            visited[next] = 1;
             current = next;
         }
         // Closed if the last point connects back to the first
-        const closed = ids.length > 2 && adjacency.get(current).includes(start);
+        const closed = ids.length > 2 && (neighborIds[2 * current] === start || (neighborCount[current] === 2 && neighborIds[2 * current + 1] === start));
         return { ids, closed };
     }
 
@@ -166,18 +183,24 @@ function stitch(segs) {
 
     // 3a. Open lines first, starting from dead ends (points with one neighbour)
     // Start with nothing as visited, mark those with dead-ends aka adjacent to only one
-    for (const [id, neighbours] of adjacency) {
-        if (neighbours.length === 1 && !visited.has(id)) {
+    for (const id of order) {
+        if (neighborCount[id] === 1 && !visited[id]) {
             chains.push(traverse(id));
         }
     }
 
     // 3b. Everything left over is a closed loop
     // Everything else must be in a closed loop
-    for (const id of adjacency.keys()) {
-        if (!visited.has(id)) {
+    for (const id of order) {
+        if (!visited[id]) {
             chains.push(traverse(id));
         }
+    }
+
+    // 4. Reset entries this call used so that it is ready for next call
+    for (const id of order) {
+        neighborCount[id] = 0;
+        visited[id] = 0;
     }
     return chains;
 }
@@ -185,15 +208,18 @@ function stitch(segs) {
 
 // ===================== 5. POINTS =====================
 
-// INPUT:  id: edge ID ("h:i:j" or "v:i:j"), field: 2D array, threshold: number, res: number,
+// INPUT:  id: edge ID, field: 2D array, threshold: number, res: number,
 //         points: "interpolate" | "midpoint"
 // OUTPUT: [x, y] in pixels
 // ACTION: "interpolate" places the point where the value crosses the threshold
 //         along that edge; "midpoint" always uses the middle of the edge
 //         (classic blocky marching squares look)
 function edgePoint(id, field, threshold, res, points = "interpolate") {
-    const [dir, si, sj] = id.split(":");
-    const i = +si, j = +sj;
+    const rows = field[0].length;
+    const dir = id % 2 ? "v" : "h"; // odd = vertical edge
+    const cell = Math.floor(id / 2); // i * rows + j
+    const i = Math.floor(cell/rows), j = cell % rows;
+
     if (points === "midpoint") {
         return dir === "h" ? [(i + 0.5) * res, j * res] : [i * res, (j + 0.5) * res];
     }
@@ -240,18 +266,23 @@ CURVES.linear = function (p, closed, o, pen) {
 
 // ACTION: smooth curve through every point; o.tension 0 = straight, 1 = standard
 CURVES.catmullRom = function (p, closed, o, pen) {
-    const { n, x, y } = accessor(p, closed);
+    const n = p.length / 2;
     if (n < 2) return;
     const k = o.tension ?? 1;
-    pen.M(x(0), y(0));
+    pen.M(p[0], p[1]);
     const segs = closed ? n : n - 1; // closed has one extra segment back to the start
     for (let i = 0; i < segs; i++) {
+        // Array index of points i-1, i, i+1, i+2: wrap for closed chains, clamp for open chains
+        const a = 2 * (i === 0 ? (closed ? n - 1 : 0) : i - 1);
+        const b = 2 * i;
+        const c = 2 * (i + 1 < n ? i + 1 : (closed ? i + 1 - n : n - 1));
+        const d = 2 * (i + 2 < n ? i + 2 : (closed ? i + 2 - n : n - 1));
         pen.C( // Curve using Bezier curve
-            x(i) + (x(i + 1) - x(i - 1)) / 6 * k,     
-            y(i) + (y(i + 1) - y(i - 1)) / 6 * k,
-            x(i + 1) - (x(i + 2) - x(i)) / 6 * k,     
-            y(i + 1) - (y(i + 2) - y(i)) / 6 * k,
-            x(i + 1), y(i + 1)
+            p[b] + (p[c] - p[a]) / 6 * k,
+            p[b + 1] + (p[c + 1] - p[a + 1]) / 6 * k,
+            p[c] - (p[d] - p[b]) / 6 * k,
+            p[c + 1] - (p[d + 1] - p[b + 1]) / 6 * k,
+            p[c], p[c + 1]
         );
     }
     if (closed) pen.Z();

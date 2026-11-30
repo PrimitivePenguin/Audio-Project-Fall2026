@@ -3,12 +3,12 @@ export let gridRes = null; // grid cell size, saved by setup() and used by draw(
 
 // Ken Perlin noise implementation
 export class Perlin {
-    constructor() {
+    constructor(random = Math.random) {
         this.permutation = [];
         for (let i = 0; i < 256; i++) this.permutation[i] = i;
         // Shuffle
         for (let i = 255; i > 0; i--) {
-            const j = Math.floor(Math.random() * (i + 1));
+            const j = Math.floor(random() * (i + 1));
             [this.permutation[i], this.permutation[j]] = [this.permutation[j], this.permutation[i]];
         }
         this.permutation = this.permutation.concat(this.permutation);
@@ -74,21 +74,56 @@ export class Perlin {
     }
 }
 
-// One shared noise instance for this module (module-level variables aren't visible to other files)
-const perlin = new Perlin();
+
+// Pseudorandom generator to sync both main and worker (also for testing)
+function mulberry32(seed) {
+    let a = seed >>> 0;
+    return function () {
+        a = (a + 0x6D2B79F5) >>> 0;
+        let t = a;
+        t = Math.imul(t ^ (t >>> 15), t | 1);
+        t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+        return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+}
+
+// Every contour uses seeded noise, so the main thread, a worker, tests and benchmarks
+// all get the same field for the same seed. 2026 matches the seed the tests and
+// benchmarks used before (their checksums stay the same).
+export const DEFAULT_SEED = 2026;
+
+export function createPerlin(seed = DEFAULT_SEED) {
+    return new Perlin(mulberry32(seed));
+}
+
+// One noise instance per seed, built once and reused (building one shuffles 256 entries;
+// no need to repeat that every frame).
+const noiseBySeed = new Map();
+export function getNoise(seed = DEFAULT_SEED) {
+    let noise = noiseBySeed.get(seed);
+    if (!noise) {
+        noise = createPerlin(seed);
+        noiseBySeed.set(seed, noise);
+    }
+    return noise;
+}
+
+// The default instance generatePerlin uses when no noise is passed.
+const perlin = getNoise(DEFAULT_SEED);
 
 // INPUT:  field: 2D array, scale, dfactor: horizontal zoom, t: time,
-//         height: vertical exaggeration (1 = normal, 2 = twice as steep)
+//         height: vertical exaggeration (1 = normal, 2 = twice as steep),
+//         noise: a Perlin instance (default: getNoise(DEFAULT_SEED))
 // OUTPUT: field filled with values 0..255
 // ACTION: samples noise per cell; height stretches values away from the
 //         middle (0.5) so hills get taller/valleys deeper without changing their width
-export function generatePerlin(field, scale, dfactor, t, height = 1) {
+export function generatePerlin(field, scale, dfactor, t, height = 1, noise = perlin) {
     for (let i = 0; i < field.length; i++) {
         for (let j = 0; j < field[i].length; j++) {
             let x = (i + (field.offsetXCells ?? 0)) * scale;
             let y = (j + (field.offsetYCells ?? 0)) * scale;
             let dampening = dfactor;
-            let value = perlin.noise(x * dampening ,y * dampening,t);
+            let value = noise.noise(x * dampening ,y * dampening,t);
             value = 0.5 + (value - 0.5) * height;
             value = Math.min(1, Math.max(0, value)); // clamp: peaks past the top become flat plateaus
             field[i][j] = 255 * value;

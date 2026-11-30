@@ -17,6 +17,7 @@ function createEditorHarness(pixelRatio = 1, options = {}) {
     let arrangement;
     let activeElement = null;
     let animationCallback = null;
+    const animationQueue = [];
     let resizeCallback;
     let animationRequests = 0;
     let modalOpen = false;
@@ -93,6 +94,11 @@ function createEditorHarness(pixelRatio = 1, options = {}) {
             }
         }
         appendChild(child) { this.append(child); return child; }
+        removeChild(child) {
+            if (child.parentElement !== this) throw new Error('Expected a child of this element');
+            child.remove();
+            return child;
+        }
         prepend(...children) {
             children.forEach((child) => { child.parentElement = this; });
             this.children.unshift(...children);
@@ -227,6 +233,7 @@ function createEditorHarness(pixelRatio = 1, options = {}) {
     const css = fs.readFileSync(path.resolve(__dirname, '../../main/resources/static/css/sequencer.css'), 'utf8');
     const cssValues = new Map([...css.matchAll(/(--roll-[\w-]+):\s*([^;]+);/g)].map((match) => [match[1], match[2]]));
     const scope = vm.createContext({
+        Blob, URL,
         getComputedStyle: () => ({ getPropertyValue: (key) => cssValues.get(key) ?? '' }),
         document: {
             get activeElement() {
@@ -314,7 +321,8 @@ function createEditorHarness(pixelRatio = 1, options = {}) {
         },
         requestAnimationFrame(callback) {
             animationRequests++;
-            animationCallback = callback;
+            if (options.queueAnimationFrames) animationQueue.push(callback);
+            else animationCallback = callback;
         },
         ResizeObserver: class {
             constructor(callback) {
@@ -395,7 +403,8 @@ function createEditorHarness(pixelRatio = 1, options = {}) {
         documentListeners,
         pointer,
         animate(timestamp) {
-            animationCallback(timestamp);
+            if (options.queueAnimationFrames) animationQueue.splice(0).forEach((callback) => callback(timestamp));
+            else animationCallback(timestamp);
         },
         get animationRequests() {
             return animationRequests;

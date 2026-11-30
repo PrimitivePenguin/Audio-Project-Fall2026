@@ -1,4 +1,5 @@
 // Node geometry/CPU benchmark, not browser frame timing. Run with node --expose-gc.
+// RES=1 node --expose-gc ... runs the contour parts at another grid size (default 10).
 const { performance } = require('node:perf_hooks');
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
@@ -9,29 +10,33 @@ global.Path2D = class { moveTo() {} lineTo() {} bezierCurveTo() {} quadraticCurv
 (async () => {
     const { setup, generatePerlin } = await import(pathToFileURL(path.join(root, 'contour/perlin_gen.js')));
     const { buildContourPaths, buildContourStrings } = await import(pathToFileURL(path.join(root, 'contour/contour.js')));
-    const args = { res: 10, scale: 0.21, dampening: 0.35, levels: 10,
+    const args = { res: Number(process.env.RES ?? 10), scale: 0.21, dampening: 0.35, levels: 10,
         settings: { curve: 'catmullRom', tension: 1, height: 1.5, points: 'interpolate' } };
+    const MAX_WHOLE_SONG_CELLS = 5_000_000;   // about 40 MB of Float64; larger songs only report the cell count
     for (const steps of [16, 1024, 16384]) {
         const width = 100 + steps * 38, height = 1184;
         const cells = (Math.ceil(width / args.res) + 1) * (Math.ceil(height / args.res) + 1);
-        if (steps === 16384) { console.log(JSON.stringify({ before: 'whole song', steps, cells, skipped: 'avoid excessive allocation; cell count only' })); continue; }
+        if (cells > MAX_WHOLE_SONG_CELLS) { console.log(JSON.stringify({ before: 'whole song', res: args.res, steps, cells, skipped: 'avoid excessive allocation; cell count only' })); continue; }
         global.document = { getElementById: () => ({ clientWidth: width, clientHeight: height }) };
         global.gc?.();
         const start = performance.now();
         const field = generatePerlin(setup(args.res, 'mesh'), args.scale, args.dampening, 0, 1.5);
         buildContourPaths(field, args.levels, args.settings);
-        console.log(JSON.stringify({ before: 'whole song', steps, cells, milliseconds: +(performance.now() - start).toFixed(2) }));
+        console.log(JSON.stringify({ before: 'whole song', res: args.res, steps, cells, milliseconds: +(performance.now() - start).toFixed(2) }));
     }
     const { ContourRegionCache } = await import(pathToFileURL(path.join(root, 'contour/region_cache.js')));
     for (const [mode, build] of [['canvas', buildContourPaths], ['svg', buildContourStrings]]) {
-        const cache = new ContourRegionCache(build);
+        // Budget raised so RES=1 still builds; the app keeps the default.
+        const cache = new ContourRegionCache(build, 3, { maxSamples: 10_000_000 });
         const view = { width: 900, height: 600, offsetX: 38 * 8192, offsetY: 400 };
+        const songSize = { width: 100 + 16384 * 38, height: 1184 };
         const start = performance.now();
-        const region = cache.get(view, args);
+        const region = cache.get(view, songSize, args);
         const coldMs = performance.now() - start;
+        if (!region) throw new Error(`bounded ${mode}: no region at res ${args.res} (invalid view or over budget)`);
         const hitStart = performance.now();
-        for (let i = 0; i < 100; i++) cache.get({ ...view, offsetX: view.offsetX + i }, args);
-        console.log(JSON.stringify({ after: 'bounded ' + mode, cells: (region.width / 10 + 1) * (region.height / 10 + 1),
+        for (let i = 0; i < 100; i++) cache.get({ ...view, offsetX: view.offsetX + i }, songSize, args);
+        console.log(JSON.stringify({ after: 'bounded ' + mode, res: args.res, cells: (region.width / args.res + 1) * (region.height / args.res + 1),
             coldMs: +coldMs.toFixed(2), hitMs: +((performance.now() - hitStart) / 100).toFixed(4), builds: cache.buildCount }));
     }
     const scope = vm.createContext({});

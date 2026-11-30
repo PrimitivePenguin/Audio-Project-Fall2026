@@ -38,28 +38,46 @@ test('reconnect reconciles an accepted in-flight snapshot and preserves a newer 
     const StompJs = transport();
     const localStorage = storage();
     const sessionStorage = storage();
-    const scope = vm.createContext({ crypto, localStorage, sessionStorage,
+    const scope = vm.createContext({ crypto, localStorage, sessionStorage, setTimeout, clearTimeout, console,
         window: { StompJs, location: { protocol: 'https:', host: 'jukebox.test' } } });
     const Collab = vm.runInContext(source + '\nProjectCollabClient', scope);
     const project = { id: projectId, version: 1, role: 'EDITOR' };
     let snapshot = { notes: ['one'] };
     const applied = [];
     const conflicts = [];
+    const presence = [];
+    const presenceConnections = [];
+    const presenceTopic = `/topic/projects/${projectId}/presence`;
     const options = { getProject: () => project, getSnapshot: () => snapshot,
-        onRemoteEvent: (event) => applied.push(event), onConflict: (message) => conflicts.push(message) };
+        onRemoteEvent: (event) => applied.push(event), onConflict: (message) => conflicts.push(message),
+        onPresence: (frame) => presence.push(frame.type),
+        onPresenceConnection: (publish) => {
+            presenceConnections.push(publish);
+            publish?.('{"type":"JOIN"}');
+        } };
     const client = new Collab(options);
     client.connect(projectId);
     const ws = StompJs.sockets.at(-1);
     ws.options.onConnect();
+    assert.deepEqual([...ws.subscriptions.keys()], ['/user/queue/sync', `/topic/projects/${projectId}`, presenceTopic]);
+    const oldPresence = ws.subscriptions.get(presenceTopic);
+    oldPresence({ body: '{"type":"ROSTER"}' });
+    assert.deepEqual(presence, ['ROSTER']);
     ws.event({ type: 'STATE_SNAPSHOT', clientId: client.clientId, revision: 1 }, true);
     client.publish('NOTES_SYNC');
     const first = ws.sent.at(-1);
     assert.equal(first.baseRevision, 1);
     ws.options.onWebSocketClose();
+    assert.equal(presenceConnections.at(-1), null);
     snapshot = { notes: ['one', 'offline'] };
     client.publish('NOTES_SYNC');
     ws.options.onConnect();
     assert.equal(ws.sent.at(-1).type, 'REQUEST_STATE');
+    assert.equal(ws.sent.at(-2).type, 'JOIN');
+    assert.deepEqual([...ws.subscriptions.keys()], ['/user/queue/sync', `/topic/projects/${projectId}`, presenceTopic]);
+    oldPresence({ body: '{"type":"LEFT"}' });
+    ws.subscriptions.get(presenceTopic)({ body: '{"type":"ROSTER"}' });
+    assert.deepEqual(presence, ['ROSTER', 'ROSTER']);
     ws.event({ type: 'STATE_SNAPSHOT', clientId: client.clientId, revision: 2, snapshot: first.snapshot }, true);
     const next = ws.sent.at(-1);
     assert.equal(next.baseRevision, 2);
@@ -171,4 +189,141 @@ test('a conflicting REST save keeps a reviewable draft and requires confirmation
     assert.deepEqual(JSON.parse(attempts[1].projectData).notes, JSON.parse(attempts[0].projectData).notes);
     assert.equal(h.elements.reviewCollabDraft.hidden, true);
     assert.match(h.elements.status.textContent, /Saved/);
+});
+
+test('three clients recover a missed reply and missed revision, ignoring stale and duplicate broadcasts', () => {
+    const StompJs = transport();
+    const sessions = Array.from({ length: 3 }, () => {
+        const timers = new Map();
+        let ticket = 0;
+        const project = { id: projectId, version: 1, role: 'EDITOR' };
+        const applied = [];
+        const scope = vm.createContext({ crypto, localStorage: storage(), sessionStorage: storage(),
+            console: { warn() {} },
+            setTimeout(fn, delay) { timers.set(++ticket, { fn, delay }); return ticket; },
+            clearTimeout(id) { timers.delete(id); },
+            window: { StompJs, location: { protocol: 'https:', host: 'jukebox.test' } } });
+        const Collab = vm.runInContext(source + '\nProjectCollabClient', scope);
+        const client = new Collab({ getProject: () => project, getSnapshot: () => ({ name: 'Editing' }),
+            onRemoteEvent(event) { applied.push(event.revision); return true; },
+            onConflict() { assert.fail('Unexpected conflict'); } });
+        client.connect(project.id);
+        const ws = StompJs.sockets.at(-1);
+        ws.options.onConnect();
+        return { ws, project, client, applied, timers };
+    });
+    const [a, b, c] = sessions;
+    const state = (session, revision, snapshot = null) => session.ws.event({
+        type: 'STATE_SNAPSHOT', clientId: session.client.clientId,
+        targetId: session.ws.sent.at(-1).targetId, revision, snapshot
+    }, true);
+    state(a, 1);
+    state(b, 1);
+    const oldRequest = c.ws.sent.at(-1);
+    [...c.timers.values()].find(({ delay }) => delay === 5000).fn();
+    assert.notEqual(c.ws.sent.at(-1).targetId, oldRequest.targetId);
+    c.ws.event({ ...oldRequest, type: 'STATE_SNAPSHOT', revision: 1 }, true);
+    assert.equal(c.client.awaitingState, true);
+    state(c, 1);
+    a.client.publish('TRACKS_SYNC', 'new');
+    const update = a.ws.sent.at(-1);
+    for (const session of [a, b]) session.ws.event({ ...update, revision: 2 });
+    assert.equal(a.project.version, 2);
+    assert.deepEqual(b.applied, [2]);
+    [...c.timers.values()].find(({ delay }) => delay === 45000).fn();
+    state(c, 2, update.snapshot);
+    assert.deepEqual(c.applied, [2]);
+    b.client.publish('AUDIO_SYNC', 'clip');
+    const second = b.ws.sent.at(-1);
+    for (const session of sessions) session.ws.event({ ...second, revision: 3 });
+    c.ws.event({ ...update, revision: 2 });
+    c.ws.event({ ...second, revision: 3 });
+    assert.deepEqual(c.applied, [2, 3]);
+    assert.equal(a.project.version, 3);
+    assert.equal(b.project.version, 3);
+});
+
+test('a remote clip move replaces only its source and retains the running transport', async () => {
+    const StompJs = transport();
+    const assetId = 'a'.repeat(64);
+    const clip = { id: 'clip', assetId, trackId: 'audio-one', startTick: 0, sourceOffsetSeconds: 0, playDurationSeconds: 0.5 };
+    const snapshot = {
+        name: 'Song', ppq: 480, stepCount: 16, tracks: [{ id: 'piano', name: 'Piano', channel: 0, program: 0 }],
+        notes: [], tempos: [{ ticks: 0, bpm: 120 }], timeSignatures: [{ ticks: 0, timeSignature: [4, 4] }],
+        loopStart: 0, loopEnd: 16,
+        arrangement: { version: 1, laneOrder: ['piano', 'audio-one', 'audio-two'],
+            tracks: [{ id: 'audio-one', name: 'One' }, { id: 'audio-two', name: 'Two' }],
+            assets: [{ id: assetId, name: 'Sound', duration: 1 }], clips: [clip] }
+    };
+    const h = createEditorHarness(1, { StompJs, pathname: `/project/${projectId}`,
+        fetch: async () => ({ ok: true, json: async () => ({
+            id: projectId, name: snapshot.name, role: 'EDITOR', version: 1, projectData: snapshot
+        }) })
+    });
+    await h.ready;
+    const ws = StompJs.sockets[0];
+    ws.options.onConnect();
+    const engine = h.engine;
+    engine.initContext();
+    engine.arrangement.assets.get(assetId).buffer = engine.audioContext.createBuffer(1, 48000, 48000);
+    await engine.play(0);
+    const anchor = engine.playbackAnchorTime;
+    const run = engine.runId;
+    engine.audioContext.currentTime = anchor + 0.03;
+    const original = engine.audioContext.sources.at(-1);
+    const update = { ...snapshot, arrangement: { ...snapshot.arrangement, clips: [{ ...clip, trackId: 'audio-two' }] } };
+    ws.event({ type: 'AUDIO_SYNC', revision: 2, snapshot: JSON.stringify(update) });
+    const replacement = engine.audioContext.sources.at(-1);
+    assert.equal(engine.isPlaying, true);
+    assert.equal(engine.runId, run);
+    assert.equal(engine.playbackAnchorTime, anchor);
+    assert.ok(original.stopTime > engine.audioContext.currentTime);
+    assert.notEqual(replacement, original);
+    assert.equal(replacement.destination.destination, engine.laneOutput('audio-two'));
+    assert.ok(Math.abs(replacement.offset - 0.03) < 1e-8);
+    const copyId = 'copy-clip';
+    const duplicateSnapshot = { ...update, arrangement: { ...update.arrangement,
+        tracks: [...update.arrangement.tracks, { id: 'audio-copy', name: 'Two Copy' }],
+        laneOrder: [...update.arrangement.laneOrder, 'audio-copy'],
+        clips: [...update.arrangement.clips, { ...clip, id: copyId, trackId: 'audio-copy' }]
+    } };
+    ws.event({ type: 'FULL_SYNC', revision: 3, snapshot: JSON.stringify(duplicateSnapshot) });
+    assert.equal(engine.arrangement.clips.get(copyId).trackId, 'audio-copy');
+    assert.equal(engine.arrangement.assets.size, 1);
+    assert.equal(engine.runId, run);
+    engine.stop();
+});
+
+test('an active gesture defers remote state and committing it preserves a conflict draft', () => {
+    const StompJs = transport();
+    const project = { id: projectId, version: 1, role: 'EDITOR' };
+    const timers = new Map();
+    let key = 0;
+    let busy = true;
+    let draft;
+    const scope = vm.createContext({ crypto, localStorage: storage(), sessionStorage: storage(), console,
+        setTimeout(fn, delay) { timers.set(++key, { fn, delay }); return key; },
+        clearTimeout(id) { timers.delete(id); },
+        window: { StompJs, location: { protocol: 'https:', host: 'jukebox.test' } } });
+    const Collab = vm.runInContext(source + '\nProjectCollabClient', scope);
+    const client = new Collab({ getProject: () => project, getSnapshot: () => ({ name: 'Local edit' }),
+        onRemoteEvent() { return busy ? 'deferred' : true; },
+        onConflict(_message, saved) { draft = saved; } });
+    client.connect(project.id);
+    const ws = StompJs.sockets.at(-1);
+    ws.options.onConnect();
+    ws.event({ type: 'STATE_SNAPSHOT', clientId: client.clientId, revision: 1 }, true);
+    ws.event({ type: 'AUDIO_SYNC', revision: 2, snapshot: '{}' });
+    assert.equal(client.blocked, false);
+    assert.equal(project.version, 1);
+    busy = false;
+    [...timers.values()].find(({ delay }) => delay === 250).fn();
+    assert.equal(project.version, 2);
+    busy = true;
+    ws.event({ type: 'AUDIO_SYNC', revision: 3, snapshot: '{}' });
+    client.publish('AUDIO_SYNC', 'local-clip');
+    assert.equal(client.blocked, true);
+    assert.equal(project.version, 2);
+    assert.equal(draft.snapshot, '{"name":"Local edit"}');
+    assert.equal(ws.sent.length, 1);
 });

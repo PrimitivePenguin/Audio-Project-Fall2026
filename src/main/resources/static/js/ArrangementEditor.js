@@ -187,6 +187,7 @@ class ArrangementEditor {
                 if (this.model !== model) return;
                 for (const clip of clips) model.deleteClip(clip.id);
                 model.assets.delete(id);
+                this.engine.reconcileAudioClips(new Set(clips.map((clip) => clip.id)));
                 this.clipboard = this.clipboard.filter((clip) => clip.assetId !== id);
                 this.hooks.discardAssetHistory(id);
                 if (this.rackAssetId === id) this.selectRackAsset(null);
@@ -288,6 +289,8 @@ class ArrangementEditor {
                     asset.fetchFailed = false;
                     asset.bytes = bytes;
                     model.assets.set(id, asset);
+                    if (existing && relinkId) this.engine.reconcileAudioClips(new Set([...model.clips.values()]
+                        .filter((clip) => clip.assetId === id).map((clip) => clip.id)));
                     added.push(asset);
                     this.preview(asset, model);
                     this.refreshRack();
@@ -460,6 +463,7 @@ class ArrangementEditor {
         this.assetJobs = this.assetJobs.then(async () => {
             for (const asset of assets) {
                 if (this.model !== model) return;
+                if (model.assets.get(asset.id) !== asset) continue;
                 try {
                     let bytes = await this.withDeadline(() => this.store.read(asset.id)).catch(() => null);
                     if (!bytes && asset.url) {
@@ -474,7 +478,10 @@ class ArrangementEditor {
                     if (bytes) {
                         const buffer = await this.decode(bytes, model);
                         if (this.model !== model) return;
+                        if (model.assets.get(asset.id) !== asset) continue;
                         asset.buffer = buffer;
+                        this.engine.reconcileAudioClips(new Set([...this.model.clips.values()]
+                            .filter((clip) => clip.assetId === asset.id).map((clip) => clip.id)));
                         asset.fetchFailed = false;
                         this.preview(asset, model);
                     }
@@ -520,6 +527,7 @@ class ArrangementEditor {
             if (!retained.has(clip.id)) this.model.deleteClip(clip.id);
         }
         for (const clip of next) this.model.setClip(clip);
+        this.engine.reconcileAudioClips(new Set([...previous, ...next].map((clip) => clip.id)));
         this.setSelection(retained, (next[0] ?? previous[0])?.trackId);
     }
 

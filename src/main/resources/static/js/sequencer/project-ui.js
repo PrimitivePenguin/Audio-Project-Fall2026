@@ -14,6 +14,7 @@ function createProjectUI(editorState, actions) {
     }
 
     let reviewingDraft = false;
+    let deferredTimelineRevision = null;
 
     function applyProjectDataFromServer(data, serverName) {
         const integer = (value, min, max) => Number.isSafeInteger(value) && value >= min && value <= max;
@@ -21,6 +22,8 @@ function createProjectUI(editorState, actions) {
             !Array.isArray(data.tracks) || !data.tracks.length || !Array.isArray(data.notes)) {
             throw new Error('Invalid project timeline.');
         }
+        const live = engine.isPlaying || engine.startPromise || engine.isPaused;
+        if (live && !engine.canApplyLiveTimeline(data, data.loopStart, data.loopEnd)) return 'timeline-deferred';
         const sequence = new NoteSequence(data.stepCount, data.ppq);
         sequence.name = [serverName, data.name].find((name) => typeof name === 'string' && name) || 'JukeBox';
         const ids = new Set();
@@ -64,6 +67,8 @@ function createProjectUI(editorState, actions) {
             }
         }
 
+        const instruments = data.instruments?.version === 1 ? data.instruments : null;
+        const changed = (before, after) => JSON.stringify(before) !== JSON.stringify(after);
         const prevNotes = new Set(selectedIds);
         const prevClips = new Set(editorState.arrangement.selected);
         const prevTrack = editorState.activeTrackId;
@@ -71,20 +76,28 @@ function createProjectUI(editorState, actions) {
         const { scrollLeft, scrollTop } = pianoViewport;
         isApplyingRemote = true;
         try {
-            // Transport is local. Stop before replacing models to release old voices and clips.
-            actions.stopPlayback();
-            actions.cancelAutomationGesture();
-            engine.arrangement = new AudioArrangement();
-            engine.replaceSequence(sequence);
-            engine.arrangement = next;
-            engine.setLoopRange(loopStart, loopEnd);
-            const instruments = data.instruments?.version === 1 ? data.instruments : null;
-            window.jukeboxSynth?.restoreState(instruments?.synth ?? null);
-            engine.restoreMix(instruments?.mixer, true);
-            window.jukeboxDrums?.restoreState(instruments?.drums ?? null);
-            engine.restoreAutomation(instruments?.automation);
+            if (live) {
+                engine.applyLiveTimeline(sequence, next);
+            } else {
+                actions.cancelEditorGesture();
+                actions.cancelAutomationGesture();
+                engine.arrangement = new AudioArrangement();
+                engine.replaceSequence(sequence);
+                engine.arrangement = next;
+                engine.setLoopRange(loopStart, loopEnd);
+            }
+            if (!live || changed(window.jukeboxSynth?.snapshot() ?? null, instruments?.synth ?? null)) {
+                window.jukeboxSynth?.restoreState(instruments?.synth ?? null);
+            }
+            if (!live || changed(engine.snapshotMix(), instruments?.mixer)) engine.restoreMix(instruments?.mixer, true);
+            if (!live || changed(window.jukeboxDrums?.snapshot() ?? null, instruments?.drums ?? null)) {
+                window.jukeboxDrums?.restoreState(instruments?.drums ?? null);
+            }
+            if (!live || changed(engine.snapshotAutomation(), instruments?.automation)) engine.restoreAutomation(instruments?.automation);
             const mutes = new Set(Array.isArray(data.mutedLanes) ? data.mutedLanes : []);
-            for (const id of new Set([...engine.mutedLanes, ...mutes])) engine.setLaneMuted(id, mutes.has(id));
+            for (const id of new Set([...engine.mutedLanes, ...mutes])) {
+                if (engine.mutedLanes.has(id) !== mutes.has(id)) engine.setLaneMuted(id, mutes.has(id));
+            }
             unavailableSample = data.sample ?? null;
             editorState.arrangement.restoreAssets();
             actions.checkHistory();
@@ -105,6 +118,7 @@ function createProjectUI(editorState, actions) {
         }
     }
 
+    const connectionStatus = getElement('collaborationStatus');
     const draftButton = getElement('downloadCollabDraft');
 
     editorState.collab = new ProjectCollabClient({
@@ -114,16 +128,19 @@ function createProjectUI(editorState, actions) {
         diagnostics: actions.syncDiagnostics,
         getSnapshot: () => databaseSnapshot(),
         canPublish: () => !databaseSaveInFlight,
-        onRemoteEvent: (event, isFullSnapshot) => {
+        onRemoteEvent: (event) => {
             if (!event.snapshot) return false;
-            if (editorState.editGesture || editorState.resizeGesture || editorState.trackGesture || editorState.arrangement.gesture || editorState.autoGesture || editorState.pointerInput) {
-                editorState.collab.conflict('A collaborator saved during an active edit.');
-                broadcastSync('FULL_SYNC', 'draft');
-                return false;
+            if (databaseSaveInFlight || engine.startPromise || editorState.arrangement.deletingAsset ||
+                editorState.editGesture || editorState.resizeGesture || editorState.trackGesture ||
+                editorState.arrangement.gesture || editorState.autoGesture || editorState.pointerInput) {
+                return 'deferred';
             }
             try {
                 const applied = applyProjectDataFromServer(JSON.parse(event.snapshot), event.name);
-                if (applied && !isFullSnapshot) actions.showStatus(`Project updated to revision ${event.revision}.`);
+                if (applied === 'timeline-deferred' && deferredTimelineRevision !== event.revision) {
+                    deferredTimelineRevision = event.revision;
+                    actions.showStatus('Stop playback to apply a collaborator’s timeline change.');
+                }
                 return applied;
             } catch (error) {
                 actions.showStatus(`Remote update could not be applied: ${error.message}`);
@@ -133,6 +150,10 @@ function createProjectUI(editorState, actions) {
         onConflict: (message, draft) => {
             draftButton.hidden = getElement('discardCollabDraft').hidden = getElement('reviewCollabDraft').hidden = !draft;
             actions.showStatus(`${message} ${draft ? 'Download the local draft before reloading or resolving manually.' : 'Reload to resume synchronization.'}`);
+        },
+        onConnection: (state) => {
+            connectionStatus.hidden = !editorState.databaseProject;
+            if (connectionStatus.textContent !== state) connectionStatus.textContent = state;
         },
         onStatus: (message) => {
             if (editorState.databaseProject) actions.showStatus(message);
@@ -164,6 +185,10 @@ function createProjectUI(editorState, actions) {
             return;
         }
         if (!editorState.databaseProject || editorState.databaseProject.role === 'VIEWER' || databaseSaveInFlight) {
+            return;
+        }
+        if (editorState.collab.deferred && !editorState.collab.blocked) {
+            actions.showStatus('Wait for the incoming project revision before saving.');
             return;
         }
         if ((editorState.collab.blocked && !reviewingDraft) || editorState.collab.inFlight) {
@@ -419,7 +444,7 @@ function createProjectUI(editorState, actions) {
         getElement('reviewCollabDraft').onclick = () => actions.runEditorAction(() => {
             const draft = editorState.collab.draft ?? editorState.collab.readDraft();
             if (!draft) return;
-            if (applyProjectDataFromServer(JSON.parse(draft.snapshot), draft.name)) {
+            if (applyProjectDataFromServer(JSON.parse(draft.snapshot), draft.name) === true) {
                 reviewingDraft = true;
                 actions.showStatus('Viewing the local draft. Save Project can submit this reviewed version after confirmation.');
             }
@@ -488,10 +513,13 @@ function createProjectUI(editorState, actions) {
                 const url = URL.createObjectURL(new Blob([result.bytes], { type: 'audio/midi' }));
                 const link = document.createElement('a');
                 link.href = url;
-                link.download = 'jukebox.mid';
+                const base = (editorState.databaseProject?.name || engine.sequence.name || 'JukeBox Song')
+                    .replace(/[<>:"/\\|?*\x00-\x1f]/g, '_')
+                    .trim().replace(/\.(mid|midi)$/i, '').replace(/[. ]+$/, '') || 'JukeBox Song';
+                link.download = `${base}.mid`;
                 link.click();
                 setTimeout(() => URL.revokeObjectURL(url), 1000);
-                actions.showStatus(`Exported full composition. ${result.warnings.join(' ')}`);
+                actions.showStatus(`Exported "${link.download}". ${result.warnings.join(' ')}`);
             } catch (error) {
                 actions.showStatus(`Export failed: ${error.message}`);
             }

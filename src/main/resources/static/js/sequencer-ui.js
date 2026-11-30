@@ -104,7 +104,7 @@ async function startSequencer({
                 'Sample uploaded. Save Project again to share its cloud URL.';
         },
         canvas: pianoCanvas, point: actions.canvasPoint, release: actions.releasePointer, run: runEditorAction,
-        canEdit: () => !editorState.arrangement.deletingAsset && editorState.databaseProject?.role !== 'VIEWER' && !engine.isPlaying && !engine.startPromise && !editorState.isStartingPlayback,
+        canEdit: () => !editorState.arrangement.deletingAsset && editorState.databaseProject?.role !== 'VIEWER',
         clearMidiTrack: () => { if (editorState.activeTrackId !== null) actions.setWorkspace('tracks', null); },
         tracksChanged: (id) => {
             syncEditorState();
@@ -135,6 +135,7 @@ async function startSequencer({
         extendPattern: (endTick) => {
             const sequence = engine.sequence;
             if (endTick <= sequence.stepToTick(engine.totalSteps) + 1e-8) return;
+            if (engine.isPlaying || engine.startPromise) throw new Error('Stop playback to extend the arrangement.');
             const existingEnd = engine.arrangement.getIndex(sequence).root?.maxEnd ?? 0;
             engine.setPatternLength(Math.ceil(sequence.tickToStep(Math.max(endTick, existingEnd)) - 1e-10));
             syncEditorState();

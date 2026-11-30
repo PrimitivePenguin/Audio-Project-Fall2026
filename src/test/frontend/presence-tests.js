@@ -46,7 +46,7 @@ test('project presence preserves a group, paints one tag, respects view changes 
         tempos: [{ ticks: 0, bpm: 120 }], timeSignatures: [{ ticks: 0, timeSignature: [4, 4] }],
         loopStart: 0, loopEnd: 16
     };
-    const h = createEditorHarness(1, { StompJs, pathname: `/project/${projectId}`,
+    const h = createEditorHarness(1, { StompJs, queueAnimationFrames: true, pathname: `/project/${projectId}`,
         fetch: async () => ({ ok: true, json: async () => ({
             id: projectId, role: 'VIEWER', name: 'Song', version: 1, projectData: snapshot
         }) })
@@ -67,6 +67,24 @@ test('project presence preserves a group, paints one tag, respects view changes 
     assert.equal(h.elements.presenceAvatars.children.length, 2);
     assert.equal(h.canvasCalls.filter((item) => item.method === 'strokeRect' && item.strokeStyle === peer.color).length, 2);
     assert.equal(h.canvasCalls.filter((item) => item.method === 'fillText' && item.args[0] === 'Peer').length, 1);
+
+    // The same peer tick must be reprojected using this browser's zoom and scroll.
+    h.elements.zoom.value = '150';
+    h.elements.zoom.oninput();
+    h.animate(11);
+    h.elements.pianoViewport.scrollLeft = 32;
+    h.elements.pianoViewport.listeners.scroll();
+    h.animate(12);
+    h.animate(12.5);
+    h.canvasCalls.length = 0;
+    receive({ type: 'POINTER', session: 'peer', participant: { session: 'peer', pointer: peer.pointer, sequence: 2 } });
+    h.animate(13);
+    const view = h.view();
+    const expectedX = h.PianoRollEditor.geometry.keyboardWidth +
+        h.engine.sequence.tickToStep(peer.pointer.tick) * h.PianoRollEditor.geometry.stepWidth - view.scrollLeft;
+    assert.ok(h.canvasCalls.some(({ method, args }) => method === 'moveTo' && args[0] === expectedX));
+    assert.equal(h.canvasCalls.some(({ method, args }) => method === 'fillRect' &&
+        args[0] === 0 && args[1] === 0 && args[2] === view.width && args[3] === view.height), false);
 
     const canvas = h.elements.pianoCanvas;
     await h.engine.play(0);
@@ -90,13 +108,13 @@ test('project presence preserves a group, paints one tag, respects view changes 
     const clips = [480, 240].map((tick) => h.engine.arrangement.createClip(assetId, audio.id, tick).id);
     editor.setWorkspace('tracks', null);
     receive({ type: 'STATE', session: 'peer', participant: { ...peer, workspace: 'tracks',
-        notes: [], clips, lane: null, track: null, pointer: { tick: 480, lane: audio.id, fraction: 0.5 }, sequence: 2 } });
+        notes: [], clips, lane: null, track: null, pointer: { tick: 480, lane: audio.id, fraction: 0.5 }, sequence: 3 } });
     h.canvasCalls.length = 0;
     h.animate(30);
     assert.equal(h.canvasCalls.filter((item) => item.method === 'strokeRect' && item.strokeStyle === peer.color).length, 2);
     assert.equal(h.canvasCalls.filter((item) => item.method === 'fillText' && item.args[0] === 'Peer').length, 1);
     receive({ type: 'STATE', session: 'peer', participant: { ...peer, workspace: 'tracks', clips: [], notes: [],
-        lane: 'piano', pointer: null, sequence: 3 } });
+        lane: 'piano', pointer: null, sequence: 4 } });
     h.canvasCalls.length = 0;
     h.animate(40);
     assert.equal(h.canvasCalls.filter((item) => item.method === 'strokeRect' && item.strokeStyle === peer.color).length, 1);

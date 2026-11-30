@@ -131,6 +131,11 @@ class ProjectWebSocketIntegrationTest {
             viewer.send(sync, new ProjectSyncRequest("viewer", "REQUEST_STATE",
                     null, null, null, null, null));
             assertEquals("STATE_SNAPSHOT", viewerReplies.next().type());
+            viewer.send(sync, new ProjectSyncRequest("viewer", "REQUEST_STATE",
+                    "state-1", 1L, null, null, null));
+            var upToDate = viewerReplies.next();
+            assertEquals("state-1", upToDate.targetId());
+            assertEquals(null, upToDate.snapshot());
 
             String traceId = UUID.randomUUID().toString();
             editor.send(sync, new ProjectSyncRequest("editor", "NOTES_SYNC",
@@ -143,6 +148,12 @@ class ProjectWebSocketIntegrationTest {
             assertTrue(event.timing().databaseMs() >= 0);
             assertTrue(event.timing().serverMs() >= event.timing().databaseMs());
             assertEquals("{\"notes\":[]}", event.snapshot());
+            viewer.send(sync, new ProjectSyncRequest("viewer", "REQUEST_STATE",
+                    "state-2", 1L, null, null, null));
+            var replay = viewerReplies.next();
+            assertEquals("state-2", replay.targetId());
+            assertEquals(2L, replay.revision());
+            assertEquals(event.snapshot(), replay.snapshot());
 
             viewer.send(sync, new ProjectSyncRequest("viewer", "NOTES_SYNC",
                     "note-2", 2L, "Song", null, "{}"));

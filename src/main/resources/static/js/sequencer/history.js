@@ -83,6 +83,15 @@ function createHistory(editorState, actions) {
             const known = new Set(order);
             const extra = engine.sequence.tracks.filter((track) => !known.has(track.id)).map((track) => track.id);
             engine.setMidiTrackOrder([...order, ...extra]);
+        } else if (entry.kind === 'track-duplicate') {
+            if (editorState.arrangement.deletingAsset) throw new Error('Wait for Sample Rack deletion to finish.');
+            const audio = Boolean(entry.record.track.audio);
+            if (side === 'before') {
+                entry.record = audio ? engine.deleteAudioTrack(entry.record.track.id) : engine.deleteMidiTrack(entry.record.track.id);
+                editorState.arrangement.setSelection(editorState.arrangement.selected, editorState.arrangement.trackId);
+            } else if (audio) engine.restoreAudioTrack(entry.record);
+            else engine.restoreMidiTrack(entry.record);
+            editorState.activeTrackId = null;
         } else if (entry.kind === 'audio-track-delete') {
             if (editorState.arrangement.deletingAsset) throw new Error('Wait for Sample Rack deletion to finish.');
             if (side === 'before') engine.restoreAudioTrack(entry.record);
@@ -99,7 +108,19 @@ function createHistory(editorState, actions) {
         editorState.overlapIds = [];
         actions.selectNote(null);
         actions.syncEditorState();
-        actions.showStatus(`${side === 'before' ? 'Undo' : 'Redo'}: ${entry.kind === 'track-order' ? 'MIDI track order' : `track '${entry.record.track.name}' deletion`}.`);
+        actions.showStatus(`${side === 'before' ? 'Undo' : 'Redo'}: ${entry.kind === 'track-order' ? 'MIDI track order' : `track '${entry.record.track.name}' ${entry.kind === 'track-duplicate' ? 'duplication' : 'deletion'}`}.`);
+    }
+
+    function duplicateTrack(id) {
+        if (editorState.databaseProject?.role === 'VIEWER' || editorState.arrangement.deletingAsset) return;
+        checkHistory();
+        actions.cancelEditorGesture();
+        editorState.arrangement.cancelDrop();
+        const record = engine.duplicateTrack(id);
+        pushHistory({ kind: 'track-duplicate', record });
+        actions.syncEditorState();
+        actions.broadcastSync('FULL_SYNC', record.track.id);
+        actions.showStatus(`Duplicated track "${record.track.name}".`);
     }
 
     function deleteTrack(track) {
@@ -145,7 +166,7 @@ function createHistory(editorState, actions) {
         }
         if (!Array.isArray(entry)) {
             if (entry.kind === 'audio-clip') {
-                if (!editorState.arrangement.hooks.canEdit()) throw new Error('Pause or stop before changing audio clips.');
+                if (!editorState.arrangement.hooks.canEdit()) throw new Error('Audio clips cannot be edited right now.');
                 if (editorState.workspaceMode === 'tracks') editorState.arrangement.hooks.clearMidiTrack();
                 editorState.arrangement.restoreEdit(entry[side === 'before' ? 'after' : 'before'], entry[side]);
                 actions.showStatus(`${side === 'before' ? 'Undo' : 'Redo'} audio clip edit.`);
@@ -203,7 +224,7 @@ function createHistory(editorState, actions) {
         for (const stack of [undoStack, redoStack]) {
             for (let i = stack.length - 1; i >= 0; i--) {
                 const action = stack[i];
-                if (action.kind === 'audio-track-delete') {
+                if (action.kind === 'audio-track-delete' || (action.kind === 'track-duplicate' && action.record.clips)) {
                     action.record.clips = action.record.clips.filter((clip) => clip.assetId !== id);
                 }
                 if (action.kind === 'audio-clip' &&
@@ -214,5 +235,5 @@ function createHistory(editorState, actions) {
         }
     }
 
-    return { checkHistory, snapshotNotes, pushHistory, reorderTrack, deleteTrack, recordEdit, restoreHistory, discardAssetHistory };
+    return { checkHistory, snapshotNotes, pushHistory, reorderTrack, deleteTrack, duplicateTrack, recordEdit, restoreHistory, discardAssetHistory };
 }

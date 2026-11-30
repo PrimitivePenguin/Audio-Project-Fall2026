@@ -54,7 +54,7 @@ function savedData() {
         }
     };
 }
-async function databaseHarness(data = savedData(), role = 'EDITOR', saveStatus = 200) {
+async function databaseHarness(data = savedData(), role = 'EDITOR', saveStatus = 200, projectName = 'Saved Song') {
     const requests = [];
     const h = setup({ pathname: '/project/11111111-1111-1111-1111-111111111111',
         fetch: async (url, options = {}) => {
@@ -63,7 +63,7 @@ async function databaseHarness(data = savedData(), role = 'EDITOR', saveStatus =
             return { ok: !saving || saveStatus === 200, status: saving ? saveStatus : 200,
                 json: async () => saving
                     ? (saveStatus === 200 ? { version: 8 } : { error: 'Project is stale; reload it before saving' })
-                    : { id: '11111111-1111-1111-1111-111111111111', name: 'Saved Song', role, version: 7,
+                    : { id: '11111111-1111-1111-1111-111111111111', name: projectName, role, version: 7,
                         projectData: JSON.stringify(data) } };
         }
     });
@@ -101,6 +101,17 @@ async function databaseHarness(data = savedData(), role = 'EDITOR', saveStatus =
         assert.equal(h.nodes.filter((node) => node.className === 'drum-panel instrument-panel').length, 1);
         h.documentListeners['jukebox:ready'](h.readyEvents[0]);
         assert.equal(h.nodes.filter((node) => node.className === 'synth-panel instrument-panel').length, 1);
+    });
+    await test('MIDI export uses the project name and makes it a safe filename', async () => {
+        const { h } = await databaseHarness(savedData(), 'EDITOR', 200, 'Unsafe / Song?.mid');
+        const links = [];
+        h.scope.document.createElement = (tagName) => {
+            const link = { tagName, href: '', download: '', click() {} };
+            links.push(link);
+            return link;
+        };
+        h.elements.exportMidi.onclick();
+        assert.equal(links[0].download, 'Unsafe _ Song_.mid');
     });
     await test('16-step drum exports use the original hit buffers and enter the rack as independent WAVs', async () => {
         const h = setup();

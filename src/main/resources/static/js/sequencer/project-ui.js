@@ -120,6 +120,7 @@ function createProjectUI(editorState, actions) {
 
     const connectionStatus = getElement('collaborationStatus');
     const draftButton = getElement('downloadCollabDraft');
+    const resumeButton = getElement('resumeCollaboration');
 
     editorState.collab = new ProjectCollabClient({
         getProject: () => editorState.databaseProject,
@@ -149,7 +150,14 @@ function createProjectUI(editorState, actions) {
         },
         onConflict: (message, draft) => {
             draftButton.hidden = getElement('discardCollabDraft').hidden = getElement('reviewCollabDraft').hidden = !draft;
-            actions.showStatus(`${message} ${draft ? 'Download the local draft before reloading or resolving manually.' : 'Reload to resume synchronization.'}`);
+            resumeButton.hidden = !draft;
+            actions.showStatus(draft ? `${message} Resume with the saved project, or review and download your local draft.` : message);
+        },
+        onReadOnly: applyDatabasePermissions,
+        onRecovered: () => {
+            reviewingDraft = false;
+            resumeButton.hidden = getElement('discardCollabDraft').hidden = getElement('reviewCollabDraft').hidden = true;
+            draftButton.hidden = !editorState.collab.readArchivedDrafts().length;
         },
         onConnection: (state) => {
             connectionStatus.hidden = !editorState.databaseProject;
@@ -187,6 +195,10 @@ function createProjectUI(editorState, actions) {
         if (!editorState.databaseProject || editorState.databaseProject.role === 'VIEWER' || databaseSaveInFlight) {
             return;
         }
+        if (editorState.collab.permissionDenied) {
+            actions.showStatus('Project access changed. Local changes are unsaved.');
+            return;
+        }
         if (editorState.collab.deferred && !editorState.collab.blocked) {
             actions.showStatus('Wait for the incoming project revision before saving.');
             return;
@@ -198,12 +210,13 @@ function createProjectUI(editorState, actions) {
         if (reviewingDraft && !window.confirm(
             `Replace server revision ${editorState.databaseProject.version} with the reviewed draft? A newer server revision will reject the save.`)) return;
         databaseSaveInFlight = true;
+        const project = editorState.databaseProject;
         try {
             const summary = editorState.arrangement.sampleSaveSummary();
-            const project = editorState.databaseProject;
             const snapshot = JSON.stringify(databaseSnapshot());
             editorState.collab.publish('FULL_SYNC', 'manual-save');
             const pendingAtSave = editorState.collab.pending;
+            editorState.collab.status('Waiting for server acknowledgement');
             const { response, body } = await editorState.arrangement.withDeadline(async (signal) => {
                 const response = await fetch(`/api/projects/${project.id}`, {
                     method: 'PUT', signal, credentials: 'same-origin',
@@ -212,15 +225,19 @@ function createProjectUI(editorState, actions) {
                 });
                 return { response, body: await response.json().catch(() => null) };
             });
+            if (editorState.databaseProject !== project) return;
             if (!response.ok) {
                 if (response.status === 409) {
                     editorState.collab.conflict(body?.error || 'The server has a newer project revision.');
-                    broadcastSync('FULL_SYNC', 'draft');
+                    editorState.collab.requestState();
                     return;
+                }
+                if ([401, 403, 404].includes(response.status)) {
+                    editorState.collab.permissionDenied = true;
+                    editorState.collab.conflict('Project access changed while saving.');
                 }
                 throw new Error(body?.error || `Save failed (${response.status})`);
             }
-            if (editorState.databaseProject !== project) return;
             if (!Number.isSafeInteger(body?.version)) throw new Error('The server did not confirm a saved revision.');
             project.version = Math.max(project.version, body.version);
             if (editorState.collab.pending === pendingAtSave || editorState.collab.pending?.snapshot === snapshot) {
@@ -230,14 +247,19 @@ function createProjectUI(editorState, actions) {
             if (reviewingDraft) {
                 reviewingDraft = false;
                 if (!editorState.collab.pending) editorState.collab.clearDraft();
-                draftButton.hidden = getElement('reviewCollabDraft').hidden = getElement('discardCollabDraft').hidden = true;
+                resumeButton.hidden = getElement('reviewCollabDraft').hidden = getElement('discardCollabDraft').hidden = true;
+                draftButton.hidden = !editorState.collab.readArchivedDrafts().length;
                 editorState.collab.blocked = false;
                 editorState.collab.requestState();
             }
+            editorState.collab.status(`Saved at revision ${body.version}`);
             actions.showStatus(`Saved "${engine.sequence.name}" to the database.${summary}`);
             editorState.arrangement.ensureAssetsUploaded();
         } catch (error) {
-            actions.showStatus(`Save failed: ${error.message}`);
+            if (editorState.databaseProject === project) {
+                editorState.collab.conflict(`Save failed: ${error.message}.`);
+                editorState.collab.requestState();
+            }
         } finally {
             databaseSaveInFlight = false;
             editorState.collab.flush();
@@ -329,7 +351,7 @@ function createProjectUI(editorState, actions) {
         editorState.collab.disconnect();
         editorState.databaseProject = null;
         reviewingDraft = false;
-        draftButton.hidden = getElement('reviewCollabDraft').hidden = getElement('discardCollabDraft').hidden = true;
+        resumeButton.hidden = draftButton.hidden = getElement('reviewCollabDraft').hidden = getElement('discardCollabDraft').hidden = true;
         getElement('saveProject').disabled = false;
         editorState.newNoteLengthSteps = 1;
         editorState.newNoteVelocity = 89;
@@ -431,13 +453,16 @@ function createProjectUI(editorState, actions) {
     }
 
     function bind() {
+        resumeButton.onclick = () => editorState.collab.resumeFromServer();
         draftButton.onclick = () => {
             const draft = editorState.collab.draft ?? editorState.collab.readDraft();
-            if (!draft) return;
-            const url = URL.createObjectURL(new Blob([draft.snapshot], { type: 'application/json' }));
+            const archived = draft ? [] : editorState.collab.readArchivedDrafts();
+            const snapshot = archived.length > 1 ? JSON.stringify(archived) : (draft ?? archived[0])?.snapshot;
+            if (!snapshot) return;
+            const url = URL.createObjectURL(new Blob([snapshot], { type: 'application/json' }));
             const link = document.createElement('a');
             link.href = url;
-            link.download = 'jukebox-collaboration-draft.json';
+            link.download = archived.length > 1 ? 'jukebox-collaboration-draft-archive.json' : 'jukebox-collaboration-draft.json';
             link.click();
             setTimeout(() => URL.revokeObjectURL(url), 0);
         };

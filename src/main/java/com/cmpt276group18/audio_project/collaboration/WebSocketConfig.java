@@ -2,12 +2,18 @@ package com.cmpt276group18.audio_project.collaboration;
 
 import java.security.Principal;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.UUID;
 
 import org.springframework.beans.factory.ObjectProvider;
 
 import org.springframework.context.annotation.Configuration;
 import org.springframework.scheduling.annotation.EnableScheduling;
+import org.springframework.scheduling.annotation.Scheduled;
+import org.springframework.scheduling.concurrent.ThreadPoolTaskScheduler;
+import org.springframework.transaction.event.TransactionalEventListener;
 import org.springframework.dao.DataAccessException;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.server.ServerHttpRequest;
@@ -42,6 +48,30 @@ public class WebSocketConfig implements WebSocketMessageBrokerConfigurer {
 
     private final ObjectProvider<SimpUserRegistry> users;
     private final ProjectService projects;
+    private final Map<PresenceRecipient, PointerGrant> pointerAccess = new ConcurrentHashMap<>();
+    private final AtomicLong permissionsGeneration = new AtomicLong();
+    private record PresenceRecipient(UUID projectId, int userId) {}
+    private record PointerGrant(long expires, long generation) {}
+
+    @TransactionalEventListener
+    public void revokePointerAccess(ProjectService.ProjectAccessRemoved event) {
+        permissionsGeneration.incrementAndGet();
+        pointerAccess.keySet().removeIf(recipient -> recipient.projectId().equals(event.projectId()));
+    }
+
+    @Scheduled(fixedDelay = 5000)
+    public void expirePointerAccess() {
+        long now = System.nanoTime();
+        pointerAccess.values().removeIf(grant -> now - grant.expires() >= 0);
+    }
+
+    @Bean(name = "taskScheduler")
+    public ThreadPoolTaskScheduler projectBrokerHeartbeats() {
+        var scheduler = new ThreadPoolTaskScheduler();
+        scheduler.setThreadNamePrefix("project-scheduler-");
+        scheduler.setPoolSize(2);
+        return scheduler;
+    }
 
     public WebSocketConfig(ProjectChannelInterceptor projectChannelInterceptor,
                            ObjectProvider<SimpUserRegistry> users, ProjectService projects) {
@@ -53,7 +83,9 @@ public class WebSocketConfig implements WebSocketMessageBrokerConfigurer {
     @Override
     public void configureMessageBroker(MessageBrokerRegistry config) {
         config.setPreservePublishOrder(true);
-        config.enableSimpleBroker("/topic", "/queue");
+        config.enableSimpleBroker("/topic", "/queue")
+                .setTaskScheduler(projectBrokerHeartbeats())
+                .setHeartbeatValue(new long[] {10000, 10000});
         config.setApplicationDestinationPrefixes("/app");
         config.setUserDestinationPrefix("/user");
     }
@@ -111,7 +143,24 @@ public class WebSocketConfig implements WebSocketMessageBrokerConfigurer {
                             .filter(candidate -> candidate.getSession(sessionId) != null)
                             .findFirst().orElse(null);
                     if (user == null) return null;
-                    projects.roleForUser(projectId, Integer.valueOf(user.getName()));
+                    int userId = Integer.parseInt(user.getName());
+                    if (destination.endsWith("/presence") &&
+                            Boolean.TRUE.equals(message.getHeaders().get(ProjectPresence.POINTER_HEADER))) {
+                        var recipient = new PresenceRecipient(projectId, userId);
+                        long now = System.nanoTime();
+                        long generation = permissionsGeneration.get();
+                        PointerGrant grant = pointerAccess.get(recipient);
+                        if (grant != null && grant.generation() == generation && now - grant.expires() < 0) {
+                            return message;
+                        }
+                        projects.roleForUser(projectId, userId);
+                        // Only cursor coordinates may use a short, non-sliding positive grant.
+                        if (pointerAccess.size() < 4096 && generation == permissionsGeneration.get()) {
+                            pointerAccess.put(recipient, new PointerGrant(now + TimeUnit.MILLISECONDS.toNanos(250), generation));
+                        }
+                    } else {
+                        projects.roleForUser(projectId, userId);
+                    }
                     return message;
                 } catch (IllegalArgumentException | ProjectAccessException | DataAccessException denied) {
                     return null;

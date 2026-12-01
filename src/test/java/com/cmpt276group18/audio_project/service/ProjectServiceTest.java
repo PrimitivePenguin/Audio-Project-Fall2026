@@ -41,7 +41,7 @@ class ProjectServiceTest {
 
     @BeforeEach
     void setUp() {
-        projectService = new ProjectService(projectRepository, collaboratorRepository, userRepository);
+        projectService = new ProjectService(projectRepository, collaboratorRepository, userRepository, event -> {});
     }
 
     @Test

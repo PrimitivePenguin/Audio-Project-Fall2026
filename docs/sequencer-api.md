@@ -704,16 +704,50 @@ To inspect synchronization, open an isolated project page with
 `?syncDiagnostics=1`, then run `jukeboxSyncDiagnostics()` in the browser console.
 For edit end-to-end measurements, enable diagnostics on both sender and receiver.
 The console summarizes the last 120 samples per metric with median, p95, maximum
-and count. Clock calibration uses round trips and reports estimated uncertainty.
+and count. A second table shows recent mutation IDs at send, acknowledgement and
+remote application. Clock calibration uses round trips and reports estimated uncertainty.
 An animation-frame metric marks a rendering opportunity, while the canvas draw
 metric measures synchronous drawing. The transaction measurement covers the
 entire Spring service call, including validation and database commit. Body byte
 counts exclude STOMP and WebSocket framing. These figures stay in memory.
 
+An edit creates a local draft and sends a full snapshot with the revision the
+editor currently displays. The server checks edit permission and the expected
+revision in the transaction. After commit it sends a private acknowledgement
+with the mutation ID to the requesting WebSocket session and publishes the
+committed snapshot to project members. Other tabs on the same account receive
+the topic update through their own subscriptions.
+If delivery is interrupted, the client subscribes again and requests the
+current state. The committed snapshot can also confirm a missed acknowledgement
+when it exactly matches the in-flight edit at its base revision or the next
+revision. A later, different snapshot leaves an ambiguous edit in the draft.
+
+Concurrent snapshot changes from the same base use first-commit-wins for
+persistence. The other tab preserves its snapshot as an unsaved local draft.
+This also applies to changes on separate objects. **Resume with saved project**
+fetches and applies the current revision, after any in-progress gesture
+finishes, and keeps the local draft available to download. Reapply independent
+changes on top of the saved revision to keep both sets of edits. **Review
+draft** lets the user inspect the local version. Replacing the saved version
+from that view requires confirmation and still enforces the revision check.
+
+Run the local Owner/Editor STOMP stress check with
+`sh mvnw -Dtest=ProjectWebSocketIntegrationTest -Djukebox.collaboration.stressSeconds=180 test`.
+It exchanges 100 alternating edit pairs, then sends both users' cursor traffic
+at 18 Hz while continuing to save and request current state. It uses an
+embedded server and mocked database repositories to count membership lookups.
+The full application tests exercise independent logins and the revision race
+with actual persistence.
+
 Presence and the Spring simple broker are process-local. Deploy a single
 instance for a common roster and consistent message delivery. Multi-instance
-deployment would require shared messaging and shared presence leases. Presence
-reuses the existing membership checks on both publication and delivery, so the
-database read cost rises with the number of recipients. Profile that cost and
-verify the web service and database regions and internal connection settings in
-the Render dashboard before changing deployment configuration.
+deployment would require shared messaging and shared presence leases. HTTP
+sessions use Spring Session JDBC and require its tables in PostgreSQL. The
+WebSocket handshake reads the HTTP session, and STOMP negotiates heartbeats
+to detect interrupted connections.
+
+Presence publication and non-pointer deliveries check membership against the
+database. Pointer delivery can reuse positive membership checks for up to
+250 ms. A committed project deletion, collaborator removal, or leave
+invalidates the grants on that instance. Project snapshots always use a fresh
+membership check.

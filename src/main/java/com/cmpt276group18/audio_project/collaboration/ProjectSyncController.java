@@ -5,11 +5,16 @@ import java.time.Instant;
 import java.util.Set;
 import java.util.UUID;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.dao.OptimisticLockingFailureException;
 import org.springframework.messaging.handler.annotation.DestinationVariable;
+import org.springframework.messaging.handler.annotation.Header;
 import org.springframework.messaging.handler.annotation.MessageExceptionHandler;
 import org.springframework.messaging.handler.annotation.MessageMapping;
 import org.springframework.messaging.simp.SimpMessagingTemplate;
+import org.springframework.messaging.simp.SimpMessageHeaderAccessor;
+import org.springframework.messaging.simp.SimpMessageType;
 import org.springframework.messaging.simp.annotation.SendToUser;
 import org.springframework.stereotype.Controller;
 
@@ -21,6 +26,7 @@ import com.cmpt276group18.audio_project.service.ProjectService.ProjectVersionCon
 
 @Controller
 public class ProjectSyncController {
+    private static final Logger LOG = LoggerFactory.getLogger(ProjectSyncController.class);
     private static final Set<String> ALLOWED_MUTATION_TYPES = Set.of(
             "NOTES_SYNC",
             "TRACKS_SYNC",
@@ -41,38 +47,39 @@ public class ProjectSyncController {
     @MessageMapping("/projects/{projectId}/sync")
     public void synchronize(@DestinationVariable UUID projectId,
                             ProjectSyncRequest request,
+                            @Header("simpSessionId") String sessionId,
                             Principal principal) {
         if (principal == null) {
             throw new ProjectAccessException("Login required");
         }
         Integer userId = Integer.valueOf(principal.getName());
-        String userPrincipal = principal.getName();
 
         if (request == null || request.type() == null) {
-            sendPrivate(userPrincipal, new ProjectSyncEvent(
+            sendPrivate(sessionId, new ProjectSyncEvent(
                     projectId, userId, null, null, "ERROR", null,
                     null, null, null, null, "Invalid sync message", Instant.now().toEpochMilli()));
             return;
         }
 
         if ("REQUEST_STATE".equals(request.type())) {
-            Project project = projectService.findReadable(projectId, userId).orElse(null);
-            if (project == null) {
-                sendPrivate(userPrincipal, new ProjectSyncEvent(projectId, userId, null,
+            var state = projectService.readState(projectId, userId).orElse(null);
+            if (state == null) {
+                sendPrivate(sessionId, new ProjectSyncEvent(projectId, userId, null,
                         request.clientId(), "ERROR", request.targetId(), null, null, null,
                         null, "Project access unavailable", Instant.now().toEpochMilli()));
                 return;
             }
+            Project project = state.project();
             boolean current = project.getVersion().equals(request.baseRevision());
-            sendPrivate(userPrincipal, new ProjectSyncEvent(
+            sendPrivate(sessionId, new ProjectSyncEvent(
                     project.getId(), userId, null, request.clientId(), "STATE_SNAPSHOT",
                     request.targetId(), project.getVersion(), project.getName(),
-                    null, current ? null : project.getProjectData(), null, Instant.now().toEpochMilli()));
+                    state.role(), current ? null : project.getProjectData(), null, Instant.now().toEpochMilli()));
             return;
         }
 
         if (!ALLOWED_MUTATION_TYPES.contains(request.type())) {
-            sendPrivate(userPrincipal, new ProjectSyncEvent(
+            sendPrivate(sessionId, new ProjectSyncEvent(
                     projectId, userId, null, request.clientId(), "ERROR", request.targetId(),
                     null, null, null, null, "Unsupported change type: " + request.type(),
                     Instant.now().toEpochMilli()));
@@ -81,27 +88,31 @@ public class ProjectSyncController {
 
         long received = System.currentTimeMillis();
         long start = System.nanoTime();
+        var trace = request.trace();
+        String traceId = trace != null && trace.id() != null && trace.id().matches("[a-f0-9-]{36}") ? trace.id() : null;
+        Double senderStart = traceId == null ? null : trace.estimatedServerStart();
+        if (senderStart != null && (!Double.isFinite(senderStart) || Math.abs(received - senderStart) > 30000)) {
+            senderStart = null;
+        }
+        Project updated;
         try {
-            Project updated = projectService.applySync(
+            updated = projectService.applySync(
                     projectId,
                     userId,
                     request.name(),
                     request.snapshot(),
                     request.baseRevision());
 
-            double databaseMs = (System.nanoTime() - start) / 1e6;
-            var trace = request.trace();
-            boolean traced = trace != null && trace.id() != null && trace.id().matches("[a-f0-9-]{36}");
-            Double senderStart = traced ? trace.estimatedServerStart() : null;
-            if (senderStart != null && (!Double.isFinite(senderStart) || Math.abs(received - senderStart) > 30000)) {
-                senderStart = null;
-            }
-            broadcast(updated, userId, request.clientId(), request.type(), request.targetId(), request.payload(),
-                    traced ? trace.id() : null, senderStart, received, databaseMs, start);
         } catch (ProjectVersionConflictException | OptimisticLockingFailureException conflict) {
-            Project current = projectService.findReadable(projectId, userId)
-                    .orElseThrow(() -> new ProjectNotFoundException("Project not found"));
-            sendPrivate(userPrincipal, new ProjectSyncEvent(
+            var timing = timing(traceId, senderStart, received, elapsed(start), start);
+            Project current = projectService.findReadable(projectId, userId).orElse(null);
+            if (current == null) {
+                sendPrivate(sessionId, new ProjectSyncEvent(projectId, userId, null, request.clientId(),
+                        "ERROR", request.targetId(), null, null, "ACCESS_DENIED", null,
+                        "Project access unavailable", Instant.now().toEpochMilli(), timing));
+                return;
+            }
+            sendPrivate(sessionId, new ProjectSyncEvent(
                     current.getId(),
                     userId,
                     projectService.displayName(userId),
@@ -113,15 +124,38 @@ public class ProjectSyncController {
                     null,
                     current.getProjectData(),
                     conflict.getMessage(),
-                    Instant.now().toEpochMilli()));
+                    Instant.now().toEpochMilli(), timing));
+            return;
         } catch (ProjectAccessException | ProjectNotFoundException | IllegalArgumentException denied) {
-            sendPrivate(userPrincipal, new ProjectSyncEvent(projectId, userId, null, request.clientId(),
-                    "ERROR", request.targetId(), null, null, null, null, denied.getMessage(), Instant.now().toEpochMilli()));
+            sendPrivate(sessionId, new ProjectSyncEvent(projectId, userId, null, request.clientId(),
+                    "ERROR", request.targetId(), null, null,
+                    denied instanceof IllegalArgumentException ? null : "ACCESS_DENIED",
+                    null, denied.getMessage(), Instant.now().toEpochMilli(),
+                    timing(traceId, senderStart, received, elapsed(start), start)));
+            return;
+        }
+
+        // A transport error after commit must not turn a saved edit into a rejection.
+        double databaseMs = elapsed(start);
+        if (traceId != null) {
+            try {
+                sendPrivate(sessionId, new ProjectSyncEvent(projectId, userId, null, request.clientId(),
+                        "ACK", request.targetId(), updated.getVersion(), updated.getName(), null, null,
+                        null, Instant.now().toEpochMilli(), timing(traceId, senderStart, received, databaseMs, start)));
+            } catch (RuntimeException deliveryFailure) {
+                LOG.warn("Project revision {} acknowledgement failed, trace {}", updated.getVersion(), traceId);
+            }
+        }
+        try {
+            broadcast(updated, userId, request.clientId(), request.type(), request.targetId(), request.payload(),
+                    traceId, senderStart, received, databaseMs, start);
+        } catch (RuntimeException deliveryFailure) {
+            LOG.warn("Project revision {} broadcast failed, trace {}", updated.getVersion(), traceId);
         }
     }
 
     @MessageExceptionHandler({ProjectAccessException.class, ProjectNotFoundException.class, IllegalArgumentException.class})
-    @SendToUser("/queue/sync")
+    @SendToUser(value = "/queue/sync", broadcast = false)
     public ProjectSyncEvent handleSyncException(Exception exception, Principal principal) {
         Integer userId = principal != null ? Integer.valueOf(principal.getName()) : null;
         return new ProjectSyncEvent(
@@ -136,15 +170,28 @@ public class ProjectSyncController {
     private void broadcast(Project project, Integer userId, String clientId, String type, String targetId, Object payload,
                            String traceId, Double senderStart, long received, double databaseMs, long start) {
         String username = projectService.displayName(userId);
-        var timing = traceId == null ? null : new ProjectSyncEvent.Timing(traceId, senderStart, received,
-                databaseMs, (System.nanoTime() - start) / 1e6);
+        var timing = timing(traceId, senderStart, received, databaseMs, start);
         messagingTemplate.convertAndSend("/topic/projects/" + project.getId(),
                 new ProjectSyncEvent(project.getId(), userId, username, clientId,
                         type, targetId, project.getVersion(), project.getName(), payload,
                         project.getProjectData(), null, Instant.now().toEpochMilli(), timing));
     }
 
-    private void sendPrivate(String userPrincipal, ProjectSyncEvent event) {
-        messagingTemplate.convertAndSendToUser(userPrincipal, "/queue/sync", event);
+    private static double elapsed(long start) {
+        return (System.nanoTime() - start) / 1e6;
+    }
+
+    private static ProjectSyncEvent.Timing timing(String traceId, Double senderStart, long received,
+                                                   double databaseMs, long start) {
+        return traceId == null ? null : new ProjectSyncEvent.Timing(traceId, senderStart, received, databaseMs, elapsed(start));
+    }
+
+    private void sendPrivate(String sessionId, ProjectSyncEvent event) {
+        // Match the destination to the server-derived session header so Spring resolves
+        // one subscription, including when the same user has several tabs open.
+        var headers = SimpMessageHeaderAccessor.create(SimpMessageType.MESSAGE);
+        headers.setSessionId(sessionId);
+        headers.setLeaveMutable(true);
+        messagingTemplate.convertAndSendToUser(sessionId, "/queue/sync", event, headers.getMessageHeaders());
     }
 }

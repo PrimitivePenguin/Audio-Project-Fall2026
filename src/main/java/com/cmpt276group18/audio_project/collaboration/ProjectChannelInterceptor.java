@@ -81,11 +81,19 @@ public class ProjectChannelInterceptor implements ChannelInterceptor {
             if (!matcher.matches()) {
                 throw new ProjectAccessException("STOMP destination is not allowed");
             }
-            if (command == StompCommand.SEND && destination.endsWith("/presence") &&
-                    !acceptPresence(message, accessor.getSessionId())) return null;
-            // The sync endpoint also serves REQUEST_STATE. The controller and service
-            // enforce read or edit permission according to the request type.
-            projectService.roleForUser(UUID.fromString(matcher.group(1)), userId);
+            UUID projectId = UUID.fromString(matcher.group(1));
+            if (command == StompCommand.SUBSCRIBE) {
+                projectService.roleForUser(projectId, userId);
+            } else if (destination.endsWith("/presence")) {
+                if (!acceptPresence(message, accessor.getSessionId())) return null;
+                try {
+                    projectService.roleForUser(projectId, userId);
+                } catch (ProjectAccessException denied) {
+                    return null;
+                }
+            }
+            // The sync handler authorizes each request according to its type so it can
+            // report a correlated permission error without tearing down the socket.
         }
         return message;
     }

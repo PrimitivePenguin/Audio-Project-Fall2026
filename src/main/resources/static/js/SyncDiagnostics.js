@@ -1,10 +1,11 @@
-// Opt-in, bounded numeric telemetry. No snapshot, identity, or network address is retained.
+// Opt-in, bounded telemetry. No snapshot, identity, or network address is retained.
 class SyncDiagnostics {
     constructor(enabled = false, monotonic = () => performance.now(), wall = () => Date.now()) {
         this.enabled = enabled;
         this.monotonic = monotonic;
         this.wall = wall;
         this.samples = new Map();
+        this.mutations = [];
         this.probes = [];
         this.clock = null;
     }
@@ -19,6 +20,12 @@ class SyncDiagnostics {
 
     begin() {
         return this.enabled ? { time: this.monotonic(), wall: this.wall() } : null;
+    }
+
+    trace(id, phase, revision) {
+        if (!this.enabled || !id) return;
+        this.mutations.push({ id, phase, revision, ms: Math.round(this.monotonic()) });
+        if (this.mutations.length > 120) this.mutations.shift();
     }
 
     calibrate(probe, received, sent) {

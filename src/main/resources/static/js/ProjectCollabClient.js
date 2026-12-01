@@ -1,7 +1,8 @@
 class ProjectCollabClient {
-    constructor({ getProject, getSnapshot, onRemoteEvent, onConflict, onStatus, onConnection, onPresence, onPresenceConnection, diagnostics, canPublish = () => true }) {
+    constructor({ getProject, getSnapshot, onRemoteEvent, onConflict, onStatus, onConnection, onPresence,
+        onPresenceConnection, onRecovered, onReadOnly, diagnostics, canPublish = () => true }) {
         Object.assign(this, { getProject, getSnapshot, onRemoteEvent, onConflict, canPublish, onStatus: onStatus ?? (() => {}) });
-        Object.assign(this, { onPresence, onPresenceConnection, diagnostics });
+        Object.assign(this, { onPresence, onPresenceConnection, onRecovered, onReadOnly, diagnostics });
         this.onConnection = onConnection ?? (() => {});
         this.connectionCount = 0;
         this.connectionEpoch = 0;
@@ -31,11 +32,52 @@ class ProjectCollabClient {
         try { return JSON.parse(localStorage.getItem(this.draftKey)); } catch { return null; }
     }
 
+    readArchivedDrafts() {
+        try { return JSON.parse(localStorage.getItem(`${this.draftKey}:archive`)) ?? []; }
+        catch { return []; }
+    }
+
+    resumeFromServer() {
+        if (!this.blocked) return;
+        if (!this.connected) {
+            this.onStatus('Waiting for the collaboration connection. Your local draft is available to download.');
+            return;
+        }
+        this.resuming = true;
+        this.recoveryReady = false;
+        this.cancelStateRequest();
+        this.requestState();
+    }
+
+    archiveDraft() {
+        if (this.archivedDraft === this.draft) return true;
+        try {
+            if (this.draft) {
+                const key = `${this.draftKey}:archive`;
+                const drafts = this.readArchivedDrafts();
+                localStorage.setItem(key, JSON.stringify([...drafts, this.draft]));
+                this.archivedDraft = this.draft;
+            }
+        } catch {
+            this.onStatus('The draft could not be archived. Download it before resuming.');
+            return false;
+        }
+        return true;
+    }
+
+    finishRecovery() {
+        this.pending = this.inFlight = null;
+        this.clearDraft();
+        this.blocked = this.resuming = false;
+        this.archivedDraft = null;
+        this.onRecovered?.();
+    }
+
     keepDraft() {
         const project = this.getProject();
         const draft = this.pending ?? this.inFlight;
         if (!project || !draft) return;
-        this.draft = { ...draft, baseRevision: project.id === this.activeProjectId ? project.version : draft.baseRevision };
+        this.draft = { ...draft, baseRevision: draft.baseRevision ?? project.version };
         try { localStorage.setItem(this.draftKey, JSON.stringify(this.draft)); }
         catch { this.onStatus('The local draft is in memory only. Download it before leaving this page.'); }
     }
@@ -49,7 +91,8 @@ class ProjectCollabClient {
         this.disconnect();
         this.activeProjectId = projectId;
         this.draft = this.readDraft();
-        if (this.draft) this.conflict('A local draft is available. Download it to recover your previous edits.');
+        if (this.draft) this.conflict('A local draft is available.');
+        else if (this.readArchivedDrafts().length) this.onRecovered?.();
         if (!projectId || !window.StompJs?.Client) {
             this.status('Disconnected');
             return;
@@ -63,6 +106,7 @@ class ProjectCollabClient {
             reconnectDelay: 2000,
             heartbeatIncoming: 10000,
             heartbeatOutgoing: 10000,
+            connectionTimeout: 12000,
             onConnect: () => {
                 if (this.client !== client) return;
                 if (this.connected) return;
@@ -95,6 +139,7 @@ class ProjectCollabClient {
             onWebSocketClose: () => {
                 if (this.client !== client) return;
                 this.connected = false;
+                this.diagnostics?.record('websocket closed', 1);
                 this.cancelStateRequest();
                 clearTimeout(this.checkTimer);
                 clearTimeout(this.ackTimer);
@@ -133,19 +178,21 @@ class ProjectCollabClient {
         clearTimeout(this.retryTimer);
         clearTimeout(this.ackTimer);
         this.deferred = null;
-        this.connected = this.blocked = false;
+        this.connected = this.blocked = this.resuming = this.permissionDenied = this.permissionDowngraded = false;
         this.pending = this.inFlight = null;
-        this.draft = null;
+        this.draft = this.archivedDraft = null;
         client?.deactivate();
     }
 
     status(state) {
-        this.onConnection(this.blocked ? 'Conflict — local changes preserved' : state);
+        this.onConnection(this.permissionDenied ? 'Project access changed' :
+            this.blocked && !this.resuming ? 'Conflict — local draft preserved' :
+                this.permissionDowngraded ? 'Read-only — editing access changed' : state);
     }
 
     scheduleCheck() {
         clearTimeout(this.checkTimer);
-        if (!this.connected || this.blocked) return;
+        if (!this.connected) return;
         this.checkTimer = setTimeout(() => {
             this.checkConnection();
             this.scheduleCheck();
@@ -160,10 +207,11 @@ class ProjectCollabClient {
     }
 
     requestState() {
-        if (!this.connected || this.blocked || this.awaitingState) return;
+        if (!this.connected || this.awaitingState) return;
         this.awaitingState = true;
         const targetId = this.stateRequest = `state-${++this.requestNumber}`;
         this.status('Synchronizing');
+        this.stateProbe = this.diagnostics?.begin();
         this.stateTimer = setTimeout(() => {
             this.cancelStateRequest();
             this.diagnostics?.record('state reply timeout', 1);
@@ -177,7 +225,7 @@ class ProjectCollabClient {
         }, 5000);
         this.stateTimer?.unref?.();
         this.send({ clientId: this.clientId, type: 'REQUEST_STATE', targetId,
-            baseRevision: this.inFlight ? null : this.getProject()?.version });
+            baseRevision: this.inFlight || this.blocked || this.deferred ? null : this.getProject()?.version });
     }
 
     frameBytes(body) {
@@ -225,6 +273,15 @@ class ProjectCollabClient {
     }
 
     applyRemote(event, full) {
+        if (event.revision < this.getProject()?.version) {
+            if (this.deferred?.event === event) this.deferred = null;
+            return;
+        }
+        if (this.resuming && !this.archiveDraft()) {
+            this.resuming = false;
+            this.status('Synchronizing');
+            return;
+        }
         let result;
         try {
             result = event.snapshot && this.applySnapshot(event, full);
@@ -232,6 +289,8 @@ class ProjectCollabClient {
             result = false;
         }
         if (result === true) {
+            this.diagnostics?.trace?.(event.timing?.id, 'applied', event.revision);
+            if (this.resuming) this.finishRecovery();
             this.getProject().version = event.revision;
             this.deferred = null;
             this.status(this.awaitingState ? 'Synchronizing' : 'Connected');
@@ -246,7 +305,7 @@ class ProjectCollabClient {
         if (!busy) console.warn('JukeBox collaboration: remote state could not be applied', { revision: event.revision, attempts });
         if (attempts >= 3) return; // The periodic check or a newer event retries authoritative state.
         this.retryTimer = setTimeout(() => {
-            if (!this.connected || this.blocked || this.deferred?.event !== event) return;
+            if (!this.connected || (this.blocked && !this.resuming) || this.deferred?.event !== event) return;
             if (busy) this.applyRemote(event, full);
             else this.requestState();
         }, busy ? (result === 'timeline-deferred' ? 1000 : 250) : attempts * 1000);
@@ -262,22 +321,32 @@ class ProjectCollabClient {
         this.pending = { type, targetId, payload, name: data.name, snapshot: JSON.stringify(data) };
         if (start) this.diagnostics.record('snapshot encode ms', this.diagnostics.monotonic() - start.time);
         this.keepDraft();
-        if (this.deferred?.event.revision > project.version) {
+        if (!this.blocked && this.deferred?.event.revision > project.version) {
             this.conflict('A collaborator saved during a local edit.');
             return;
         }
-        if (this.blocked) this.onConflict(this.conflictMessage, this.draft);
+        if (this.blocked) {
+            this.resuming = false;
+            this.onConflict(this.conflictMessage, this.draft);
+        }
         this.flush();
     }
 
     flush() {
-        if (!this.connected || this.awaitingState || this.blocked || this.inFlight || !this.pending || !this.canPublish()) return;
+        if (!this.connected || this.awaitingState || this.blocked || this.permissionDenied ||
+            this.getProject()?.role === 'VIEWER' || this.inFlight || !this.pending || !this.canPublish()) return;
+        if (this.deferred?.event.revision > this.getProject().version) {
+            this.conflict('The project changed while local edits were pending.');
+            return;
+        }
         this.inFlight = { ...this.pending, baseRevision: this.getProject().version };
         this.pending = null;
         this.editProbe = this.diagnostics?.begin();
-        const trace = this.editProbe ? { id: crypto.randomUUID(), estimatedServerStart: this.pendingServerStart ?? this.diagnostics.serverNow() } : undefined;
-        this.editTrace = trace?.id;
+        const trace = { id: crypto.randomUUID(), estimatedServerStart: this.pendingServerStart ?? this.diagnostics?.serverNow() };
+        this.editTrace = trace.id;
+        this.diagnostics?.trace?.(trace.id, 'sent', this.inFlight.baseRevision);
         this.pendingServerStart = null;
+        this.status('Waiting for server acknowledgement');
         this.send({ ...this.inFlight, clientId: this.clientId, trace });
         clearTimeout(this.ackTimer);
         if (this.inFlight && this.connected) {
@@ -288,6 +357,7 @@ class ProjectCollabClient {
 
     conflict(message) {
         this.blocked = true;
+        this.resuming = false;
         this.conflictMessage = message;
         this.cancelStateRequest();
         clearTimeout(this.ackTimer);
@@ -299,7 +369,7 @@ class ProjectCollabClient {
     }
 
     handleFrame(client, frame) {
-        if (client !== this.client || this.blocked) return;
+        if (client !== this.client) return;
         let event;
         try { event = JSON.parse(frame.body); } catch { return; }
         const project = this.getProject();
@@ -309,28 +379,62 @@ class ProjectCollabClient {
             if (event.revision > project.version + 1) this.diagnostics.record('revision gap', event.revision - project.version - 1);
             this.diagnostics.record('database transaction ms', event.timing?.databaseMs);
             this.diagnostics.record('server before broadcast ms', event.timing?.serverMs);
+            this.diagnostics.trace?.(event.timing?.id, event.type === 'ACK' ? 'ack received' : 'frame received', event.revision);
         }
-        const privateReply = ['STATE_SNAPSHOT', 'CONFLICT', 'ERROR'].includes(event.type);
+        const privateReply = ['STATE_SNAPSHOT', 'ACK', 'CONFLICT', 'ERROR'].includes(event.type);
         if (!privateReply && !['NOTES_SYNC', 'TRACKS_SYNC', 'AUDIO_SYNC', 'SETTINGS_SYNC',
             'INSTRUMENTS_SYNC', 'FULL_SYNC', 'REST_SYNC'].includes(event.type)) return;
         if (privateReply && event.clientId !== this.clientId) return;
         if (event.type === 'STATE_SNAPSHOT' && (!this.awaitingState ||
             ((typeof event.targetId === 'string' && event.targetId.startsWith('state-')) && event.targetId !== this.stateRequest))) return;
-        if (event.type === 'ERROR' && (typeof event.targetId === 'string' && event.targetId.startsWith('state-'))) {
+        if (event.type === 'ERROR' && !event.timing?.id &&
+            typeof event.targetId === 'string' && event.targetId.startsWith('state-')) {
             if (event.targetId !== this.stateRequest) return;
             this.cancelStateRequest();
+            this.permissionDenied = true;
+            this.resuming = this.recoveryReady = false;
             if (this.pending || this.inFlight) this.conflict('Project access changed while local edits were pending.');
             else this.status('Disconnected');
             return;
         }
+        if (['ACK', 'ERROR', 'CONFLICT'].includes(event.type) && event.timing?.id &&
+            (!this.inFlight || this.editTrace !== event.timing.id)) return;
+        if (event.type === 'STATE_SNAPSHOT') {
+            this.cancelStateRequest();
+            this.misses = 0;
+            this.permissionDenied = false;
+            if (this.stateProbe) this.diagnostics.record('state request rtt ms', this.diagnostics.monotonic() - this.stateProbe.time);
+            if (event.payload === 'VIEWER' && project.role !== 'VIEWER') {
+                project.role = 'VIEWER';
+                this.permissionDowngraded = true;
+                this.onReadOnly?.();
+                if (!this.blocked && (this.pending || this.inFlight)) this.conflict('Project editing access changed.');
+            }
+            this.recoveryReady = this.resuming;
+        }
+        if (this.blocked) {
+            if (event.snapshot && Number.isSafeInteger(event.revision) && event.revision >= project.version &&
+                (!this.deferred || event.revision >= this.deferred.event.revision)) {
+                this.deferred = { event, full: true, attempts: 0 };
+            }
+            if (this.resuming && this.recoveryReady && this.deferred && (this.deferred.event === event || event.type === 'STATE_SNAPSHOT')) {
+                this.applyRemote(this.deferred.event, true);
+            }
+            return;
+        }
         if (event.type === 'ERROR' || event.type === 'CONFLICT') {
-            this.conflict(event.type === 'CONFLICT' ? 'The server has a newer project revision.' : 'The server rejected an edit.');
+            if (event.type === 'ERROR' && event.payload === 'ACCESS_DENIED') this.permissionDenied = true;
+            if (event.type === 'CONFLICT' && event.snapshot &&
+                (!this.deferred || event.revision >= this.deferred.event.revision)) {
+                this.deferred = { event, full: true, attempts: 0 };
+            }
+            this.conflict(event.type === 'CONFLICT' ? 'The server has a newer project revision.' :
+                this.permissionDenied ? 'Project editing access changed.' : 'Save failed. The server rejected the edit.');
             return;
         }
         if (!Number.isSafeInteger(event.revision)) return;
         if (event.revision < project.version) {
             if (event.type === 'STATE_SNAPSHOT') {
-                this.cancelStateRequest();
                 this.status(this.deferred ? 'Synchronizing' : 'Connected');
                 this.flush();
             }
@@ -338,13 +442,16 @@ class ProjectCollabClient {
         }
         if (event.type === 'REST_SYNC' && event.clientId === this.clientId) return;
         if (event.type === 'STATE_SNAPSHOT') {
-            this.cancelStateRequest();
-            this.misses = 0;
             clearTimeout(this.ackTimer);
-            if (this.inFlight && event.snapshot === this.inFlight.snapshot && event.revision > project.version) {
+            if (this.inFlight && event.snapshot === this.inFlight.snapshot &&
+                (this.inFlight.name == null || event.name === this.inFlight.name) &&
+                (event.revision === this.inFlight.baseRevision || event.revision === this.inFlight.baseRevision + 1)) {
                 this.inFlight = null;
                 project.version = event.revision;
-                if (!this.pending) this.clearDraft();
+                if (!this.pending) {
+                    this.clearDraft();
+                    this.onStatus(`Project saved at revision ${event.revision}.`);
+                } else this.keepDraft();
             } else if ((this.inFlight || this.pending) && event.revision > project.version) {
                 this.conflict('The project changed while local edits were pending.');
                 return;
@@ -352,17 +459,20 @@ class ProjectCollabClient {
                 this.pending ??= this.inFlight;
                 this.inFlight = null;
             }
-            if (!this.pending && event.revision > project.version &&
-                (!this.deferred || event.revision >= this.deferred.event.revision)) this.applyRemote(event, true);
+            const latest = this.deferred?.event.revision > event.revision ? this.deferred.event : event;
+            if (!this.pending && latest.revision > project.version) this.applyRemote(latest, true);
             else this.status(this.deferred ? 'Synchronizing' : 'Connected');
             this.flush();
             return;
         }
-        if (event.clientId === this.clientId && this.inFlight && event.snapshot === this.inFlight.snapshot) {
+        if (event.clientId === this.clientId && this.inFlight &&
+            (event.timing?.id ? event.timing.id === this.editTrace :
+                event.type !== 'ACK' && event.snapshot === this.inFlight.snapshot)) {
             if (this.editTrace && this.editTrace === event.timing?.id && this.editProbe) {
-                this.diagnostics.record('edit durable acknowledgement rtt ms', this.diagnostics.monotonic() - this.editProbe.time);
+                this.diagnostics?.record('edit durable acknowledgement rtt ms', this.diagnostics.monotonic() - this.editProbe.time);
                 this.editTrace = this.editProbe = null;
             }
+            this.diagnostics?.trace?.(event.timing?.id, 'save confirmed', event.revision);
             project.version = event.revision;
             clearTimeout(this.ackTimer);
             this.inFlight = null;
@@ -371,11 +481,18 @@ class ProjectCollabClient {
                 this.clearDraft();
                 this.onStatus(`Project saved at revision ${event.revision}.`);
             }
+            this.status(this.pending ? 'Sending changes' : `Saved at revision ${event.revision}`);
+            const deferred = this.deferred;
+            if (!this.pending && deferred?.event.revision > project.version) this.applyRemote(deferred.event, deferred.full);
             this.flush();
-        } else if (event.revision <= project.version) {
+        } else if (event.type === 'ACK' || event.revision <= project.version) {
             return;
         } else if (this.pending || this.inFlight) {
-            this.conflict('A collaborator saved while local edits were pending.');
+            if (!this.deferred || event.revision >= this.deferred.event.revision) {
+                this.deferred = { event, full: true, attempts: 0 };
+            }
+            if (this.inFlight) this.requestState();
+            else this.conflict('A collaborator saved while local edits were pending.');
         } else if (!this.deferred || event.revision >= this.deferred.event.revision) {
             // Broadcasts are full snapshots, so the newest valid event can bridge a revision gap.
             this.applyRemote(event, false);

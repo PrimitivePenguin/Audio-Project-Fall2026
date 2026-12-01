@@ -6,6 +6,7 @@ import java.util.UUID;
 import java.util.Objects;
 
 import org.springframework.stereotype.Service;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.transaction.annotation.Transactional;
 
 import com.cmpt276group18.audio_project.models.projects.Project;
@@ -21,13 +22,17 @@ public class ProjectService {
     private final ProjectRepository projectRepository;
     private final ProjectCollaboratorRepository collaboratorRepository;
     private final UserRepository userRepository;
+    private final ApplicationEventPublisher events;
+
+    public record ProjectAccessRemoved(UUID projectId) {}
 
     public ProjectService(ProjectRepository projectRepository,
                           ProjectCollaboratorRepository collaboratorRepository,
-                          UserRepository userRepository) {
+                          UserRepository userRepository, ApplicationEventPublisher events) {
         this.projectRepository = projectRepository;
         this.collaboratorRepository = collaboratorRepository;
         this.userRepository = userRepository;
+        this.events = events;
     }
 
     @Transactional
@@ -66,6 +71,13 @@ public class ProjectService {
                 ? projectRepository.findById(projectId) : Optional.empty();
     }
 
+    public record ReadableState(Project project, ProjectRole role) {}
+
+    public Optional<ReadableState> readState(UUID projectId, Integer userId) {
+        return hasRole(projectId, userId).flatMap(membership -> projectRepository.findById(projectId)
+                .map(project -> new ReadableState(project, membership.getRole())));
+    }
+
     @Transactional
     public Project update(UUID projectId, Integer userId, String name, String projectData, Long version) {
         Project project = requireProject(projectId);
@@ -90,6 +102,7 @@ public class ProjectService {
         requireProject(projectId);
         collaboratorRepository.deleteAll(collaboratorRepository.findByProjectId(projectId));
         projectRepository.deleteById(projectId);
+        events.publishEvent(new ProjectAccessRemoved(projectId));
     }
 
     public List<ProjectCollaborator> collaborators(UUID projectId, Integer userId) {
@@ -147,6 +160,7 @@ public class ProjectService {
             throw new ProjectAccessException("A project must always have one owner");
         }
         collaboratorRepository.delete(collaborator);
+        events.publishEvent(new ProjectAccessRemoved(projectId));
     }
 
     @Transactional
@@ -158,6 +172,7 @@ public class ProjectService {
             throw new ProjectAccessException("The owner cannot leave; transfer ownership first");
         }
         collaboratorRepository.delete(collaborator);
+        events.publishEvent(new ProjectAccessRemoved(projectId));
     }
 
     @Transactional

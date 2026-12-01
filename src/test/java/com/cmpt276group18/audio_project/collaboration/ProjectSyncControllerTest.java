@@ -11,6 +11,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.ArgumentCaptor;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyMap;
 import static org.mockito.ArgumentMatchers.eq;
 import org.mockito.Mock;
 import static org.mockito.Mockito.lenient;
@@ -22,6 +23,7 @@ import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.messaging.simp.SimpMessagingTemplate;
 
 import com.cmpt276group18.audio_project.models.projects.Project;
+import com.cmpt276group18.audio_project.models.projects.ProjectRole;
 import com.cmpt276group18.audio_project.service.ProjectService;
 import com.cmpt276group18.audio_project.service.ProjectService.ProjectAccessException;
 import com.cmpt276group18.audio_project.service.ProjectService.ProjectVersionConflictException;
@@ -79,7 +81,7 @@ class ProjectSyncControllerTest {
         ProjectSyncRequest req = mockRequest("client-1", "NOTES_SYNC", "note-1", 1L, "Song", "{}");
 
         assertThrows(ProjectAccessException.class,
-                () -> controller.synchronize(projectId, req, null));
+                () -> controller.synchronize(projectId, req, "test-session", null));
     }
 
     @Test
@@ -87,14 +89,15 @@ class ProjectSyncControllerTest {
         UUID projectId = UUID.randomUUID();
         Project project = mockProject(projectId, "Collab Track", 5L, "{\"notes\":[]}");
 
-        when(projectService.findReadable(projectId, 42)).thenReturn(Optional.of(project));
+        when(projectService.readState(projectId, 42))
+                .thenReturn(Optional.of(new ProjectService.ReadableState(project, ProjectRole.EDITOR)));
 
         ProjectSyncRequest req = mockRequest("client-1", "REQUEST_STATE", "state-1", null, null, null);
 
-        controller.synchronize(projectId, req, principalFor(42));
+        controller.synchronize(projectId, req, "test-session", principalFor(42));
 
         ArgumentCaptor<ProjectSyncEvent> eventCaptor = ArgumentCaptor.forClass(ProjectSyncEvent.class);
-        verify(messagingTemplate).convertAndSendToUser(eq("42"), eq("/queue/sync"), eventCaptor.capture());
+        verify(messagingTemplate).convertAndSendToUser(eq("test-session"), eq("/queue/sync"), eventCaptor.capture(), anyMap());
         verify(messagingTemplate, never()).convertAndSend(any(String.class), any(Object.class));
 
         ProjectSyncEvent sent = eventCaptor.getValue();
@@ -117,7 +120,7 @@ class ProjectSyncControllerTest {
         ProjectSyncRequest req = mockRequest(
                 "client-1", "NOTES_SYNC", "note-1", 5L, "Collab Track", snapshot);
 
-        controller.synchronize(projectId, req, principalFor(42));
+        controller.synchronize(projectId, req, "test-session", principalFor(42));
 
         ArgumentCaptor<ProjectSyncEvent> eventCaptor = ArgumentCaptor.forClass(ProjectSyncEvent.class);
         verify(messagingTemplate).convertAndSend(
@@ -142,10 +145,10 @@ class ProjectSyncControllerTest {
 
         ProjectSyncRequest req = mockRequest("client-1", "NOTES_SYNC", "note-1", 5L, "Collab Track", "{}");
 
-        controller.synchronize(projectId, req, principalFor(42));
+        controller.synchronize(projectId, req, "test-session", principalFor(42));
 
         ArgumentCaptor<ProjectSyncEvent> eventCaptor = ArgumentCaptor.forClass(ProjectSyncEvent.class);
-        verify(messagingTemplate).convertAndSendToUser(eq("42"), eq("/queue/sync"), eventCaptor.capture());
+        verify(messagingTemplate).convertAndSendToUser(eq("test-session"), eq("/queue/sync"), eventCaptor.capture(), anyMap());
         verify(messagingTemplate, never()).convertAndSend(any(String.class), any(Object.class));
 
         ProjectSyncEvent conflict = eventCaptor.getValue();
@@ -159,10 +162,10 @@ class ProjectSyncControllerTest {
         UUID projectId = UUID.randomUUID();
         ProjectSyncRequest req = mockRequest("client-1", "DROP_DATABASE", "x", 1L, "Song", "{}");
 
-        controller.synchronize(projectId, req, principalFor(42));
+        controller.synchronize(projectId, req, "test-session", principalFor(42));
 
         ArgumentCaptor<ProjectSyncEvent> eventCaptor = ArgumentCaptor.forClass(ProjectSyncEvent.class);
-        verify(messagingTemplate).convertAndSendToUser(eq("42"), eq("/queue/sync"), eventCaptor.capture());
+        verify(messagingTemplate).convertAndSendToUser(eq("test-session"), eq("/queue/sync"), eventCaptor.capture(), anyMap());
         verify(projectService, never()).applySync(any(), any(), any(), any(), any());
         assertEquals("ERROR", eventCaptor.getValue().type());
     }

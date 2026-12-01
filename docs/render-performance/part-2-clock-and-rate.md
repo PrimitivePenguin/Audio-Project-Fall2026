@@ -17,4 +17,3 @@ After:
   - skip updates when nothing is visible (contour off-screen or hidden behind other panels)
   - stop work that has already been replaced before it is drawn
 - Measure: frame benchmark (`totalMs`, `totalP95Ms`) and, new for this part, how long the page is blocked per second.
-

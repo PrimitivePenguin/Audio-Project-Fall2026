@@ -2,6 +2,7 @@ package com.cmpt276group18.audio_project.collaboration;
 
 import java.security.Principal;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.UUID;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -13,6 +14,8 @@ import org.springframework.messaging.simp.stomp.StompHeaderAccessor;
 import org.springframework.messaging.support.ChannelInterceptor;
 import org.springframework.messaging.support.MessageHeaderAccessor;
 import org.springframework.stereotype.Component;
+import org.springframework.context.event.EventListener;
+import org.springframework.web.socket.messaging.SessionDisconnectEvent;
 
 import com.cmpt276group18.audio_project.controller.UserManagementController;
 import com.cmpt276group18.audio_project.service.ProjectService;
@@ -21,11 +24,26 @@ import com.cmpt276group18.audio_project.service.ProjectService.ProjectAccessExce
 @Component
 public class ProjectChannelInterceptor implements ChannelInterceptor {
     private static final String PROJECT_ID = "([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})";
-    private static final Pattern PROJECT_SUBSCRIPTION = Pattern.compile("/topic/projects/" + PROJECT_ID);
-    private static final Pattern PROJECT_SEND = Pattern.compile("/app/projects/" + PROJECT_ID + "/sync");
+    private static final Pattern PROJECT_SUBSCRIPTION = Pattern.compile("/topic/projects/" + PROJECT_ID + "(?:/presence)?");
+    private static final Pattern PROJECT_SEND = Pattern.compile("/app/projects/" + PROJECT_ID + "/(?:sync|presence)");
     private static final String PRIVATE_SUBSCRIPTION = "/user/queue/sync";
 
     private final ProjectService projectService;
+    private final Map<String, RateWindow> presenceRates = new ConcurrentHashMap<>();
+
+    private record RateWindow(long second, int count) {}
+
+    @EventListener
+    public void disconnect(SessionDisconnectEvent event) {
+        presenceRates.remove(event.getSessionId());
+    }
+
+    private boolean acceptPresence(Message<?> message, String session) {
+        if (!(message.getPayload() instanceof byte[] bytes) || bytes.length > 24576 || session == null) return false;
+        long second = System.nanoTime() / 1_000_000_000;
+        return presenceRates.compute(session, (id, rate) -> rate == null || rate.second() != second
+                ? new RateWindow(second, 1) : new RateWindow(second, Math.min(33, rate.count() + 1))).count() <= 32;
+    }
 
     public ProjectChannelInterceptor(ProjectService projectService) {
         this.projectService = projectService;
@@ -63,6 +81,8 @@ public class ProjectChannelInterceptor implements ChannelInterceptor {
             if (!matcher.matches()) {
                 throw new ProjectAccessException("STOMP destination is not allowed");
             }
+            if (command == StompCommand.SEND && destination.endsWith("/presence") &&
+                    !acceptPresence(message, accessor.getSessionId())) return null;
             // The sync endpoint also serves REQUEST_STATE. The controller and service
             // enforce read or edit permission according to the request type.
             projectService.roleForUser(UUID.fromString(matcher.group(1)), userId);

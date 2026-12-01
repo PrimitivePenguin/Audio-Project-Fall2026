@@ -162,4 +162,3 @@ Part 1 findings:
 - The reason: in the browser, the geometry is now a small part of an update. In the worst case `renderMs` (paint, 39 ms) is the biggest cost, and most of `drawMs` (22 ms) is building the SVG `d` strings and `<path>` elements, not the contour maths.
 - Bounded canvas and svg are single cold builds of a small region, so they vary by about 10% between runs. The 1.2 → 1.3 differences there are noise.
 - So faster maths alone won't make the animation smooth in Firefox. Part 2 (clock and rate) is the right next step, and the SVG paint cost is Part 3.
-

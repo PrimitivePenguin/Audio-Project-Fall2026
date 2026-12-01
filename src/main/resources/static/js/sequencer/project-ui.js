@@ -123,6 +123,9 @@ function createProjectUI(editorState, actions) {
 
     editorState.collab = new ProjectCollabClient({
         getProject: () => editorState.databaseProject,
+        onPresence: actions.presenceFrame,
+        onPresenceConnection: actions.presenceConnection,
+        diagnostics: actions.syncDiagnostics,
         getSnapshot: () => databaseSnapshot(),
         canPublish: () => !databaseSaveInFlight,
         onRemoteEvent: (event) => {

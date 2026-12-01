@@ -70,7 +70,7 @@ class ProjectWebSocketIntegrationTest {
     @ImportAutoConfiguration({TomcatServletWebServerAutoConfiguration.class,
             DispatcherServletAutoConfiguration.class, WebMvcAutoConfiguration.class})
     @Import({WebSocketConfig.class, ProjectChannelInterceptor.class, ProjectSyncController.class,
-            ProjectService.class, TestSessions.class})
+            ProjectService.class, ProjectPresence.class, TestSessions.class})
     static class Server {}
 
     @RestController
@@ -137,11 +137,16 @@ class ProjectWebSocketIntegrationTest {
             assertEquals("state-1", upToDate.targetId());
             assertEquals(null, upToDate.snapshot());
 
+            String traceId = UUID.randomUUID().toString();
             editor.send(sync, new ProjectSyncRequest("editor", "NOTES_SYNC",
-                    "note-1", 1L, "Song", null, "{\"notes\":[]}"));
+                    "note-1", 1L, "Song", null, "{\"notes\":[]}",
+                    new ProjectSyncRequest.Trace(traceId, (double) System.currentTimeMillis())));
             ProjectSyncEvent event = updates.next();
             assertEquals("NOTES_SYNC", event.type());
             assertEquals(2L, event.revision());
+            assertEquals(traceId, event.timing().id());
+            assertTrue(event.timing().databaseMs() >= 0);
+            assertTrue(event.timing().serverMs() >= event.timing().databaseMs());
             assertEquals("{\"notes\":[]}", event.snapshot());
             viewer.send(sync, new ProjectSyncRequest("viewer", "REQUEST_STATE",
                     "state-2", 1L, null, null, null));
@@ -198,6 +203,90 @@ class ProjectWebSocketIntegrationTest {
         } finally {
             client.stop();
         }
+    }
+
+    @Test
+    void presenceSharesRosterWithoutSavingAndRevokedSessionsStopReceiving() throws Exception {
+        UUID id = UUID.randomUUID();
+        var owner = new ProjectCollaborator(id, 51, ProjectRole.OWNER, null);
+        var viewer = new ProjectCollaborator(id, 52, ProjectRole.VIEWER, null);
+        when(collaborators.findByProjectIdAndUserId(id, 51)).thenReturn(Optional.of(owner));
+        when(collaborators.findByProjectIdAndUserId(id, 52)).thenReturn(Optional.of(viewer));
+        when(users.findById(51)).thenReturn(Optional.of(new com.cmpt276group18.audio_project.models.usermanagement.UserInfo(
+                "Session Owner", "fixture", "owner@example.test")));
+        when(users.findById(52)).thenReturn(Optional.of(new com.cmpt276group18.audio_project.models.usermanagement.UserInfo(
+                "Session Viewer", "fixture", "viewer@example.test")));
+        String topic = "/topic/projects/" + id + "/presence";
+        String endpoint = "/app/projects/" + id + "/presence";
+        var client = newClient();
+        try {
+            var first = connect(client, sessionCookie(51), localOrigin(), null);
+            var second = connect(client, sessionCookie(52), localOrigin(), null);
+            var tab = connect(client, sessionCookie(51), localOrigin(), null);
+            var firstFrames = presenceQueue(first, topic);
+            var secondFrames = presenceQueue(second, topic);
+            var tabFrames = presenceQueue(tab, topic);
+            await().atMost(Duration.ofSeconds(5)).until(() ->
+                    broker.getSubscriptionRegistry().findSubscriptions(messageFor(topic)).size() == 3);
+            var joins = java.util.List.of(first, second, tab);
+            for (int i = 0; i < joins.size(); i++) {
+                joins.get(i).send(endpoint, new ProjectPresence.Update("JOIN", "join-" + i, "piano",
+                        "piano", null, java.util.List.of("note"), java.util.List.of(), null, null));
+                var frame = firstFrames.poll(5, TimeUnit.SECONDS);
+                assertNotNull(frame);
+                assertEquals(i + 1, frame.roster().size());
+                assertEquals(frame, secondFrames.poll(5, TimeUnit.SECONDS));
+                assertEquals(frame, tabFrames.poll(5, TimeUnit.SECONDS));
+                if (i == 2) {
+                    var owners = frame.roster().stream().filter(peer -> peer.user() == 51).toList();
+                    assertEquals("Session Owner", owners.getFirst().username());
+                    assertEquals(owners.getFirst().color(), owners.getLast().color());
+                    assertTrue(!owners.getFirst().session().equals(owners.getLast().session()));
+                    assertTrue(frame.roster().stream().anyMatch(peer -> peer.username().equals("Session Viewer")
+                            && !peer.color().equals(owners.getFirst().color())));
+                }
+            }
+            var samples = new java.util.ArrayList<Double>();
+            for (int i = 0; i < 16; i++) {
+                long start = System.nanoTime();
+                second.send(endpoint, new ProjectPresence.Update("POINTER", null, null, null,
+                        new ProjectPresence.Pointer(i * 12L, 60, null, null), null, null, null, null));
+                var frame = firstFrames.poll(5, TimeUnit.SECONDS);
+                assertNotNull(frame);
+                samples.add((System.nanoTime() - start) / 1e6);
+                assertEquals("POINTER", frame.type());
+                assertEquals(null, frame.participant().notes());
+                assertNotNull(secondFrames.poll(5, TimeUnit.SECONDS));
+                assertNotNull(tabFrames.poll(5, TimeUnit.SECONDS));
+            }
+            samples.sort(Double::compareTo);
+            System.out.printf(java.util.Locale.ROOT, "Loopback STOMP presence ms n=%d median=%.2f p95=%.2f max=%.2f%n",
+                    samples.size(), (samples.get(7) + samples.get(8)) / 2, samples.get(15), samples.getLast());
+            when(collaborators.findByProjectIdAndUserId(id, 52)).thenReturn(Optional.empty());
+            first.send(endpoint, new ProjectPresence.Update("STATE", null, "tracks", null, null,
+                    java.util.List.of(), java.util.List.of("clip"), "audio", null));
+            assertNotNull(firstFrames.poll(5, TimeUnit.SECONDS));
+            assertNotNull(tabFrames.poll(5, TimeUnit.SECONDS));
+            assertEquals(null, secondFrames.poll(300, TimeUnit.MILLISECONDS));
+            tab.disconnect();
+            var left = firstFrames.poll(5, TimeUnit.SECONDS);
+            assertNotNull(left);
+            assertEquals("LEFT", left.type());
+            org.mockito.Mockito.verifyNoInteractions(projects);
+        } finally {
+            client.stop();
+        }
+    }
+
+    private LinkedBlockingQueue<ProjectPresence.Frame> presenceQueue(StompSession session, String topic) {
+        var frames = new LinkedBlockingQueue<ProjectPresence.Frame>();
+        session.subscribe(topic, new StompFrameHandler() {
+            @Override public Type getPayloadType(StompHeaders headers) { return ProjectPresence.Frame.class; }
+            @Override public void handleFrame(StompHeaders headers, Object payload) {
+                frames.add((ProjectPresence.Frame) payload);
+            }
+        });
+        return frames;
     }
 
     private WebSocketStompClient newClient() {

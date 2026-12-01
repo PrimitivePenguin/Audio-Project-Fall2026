@@ -1,7 +1,10 @@
 class ProjectCollabClient {
-    constructor({ getProject, getSnapshot, onRemoteEvent, onConflict, onStatus, onConnection, canPublish = () => true }) {
+    constructor({ getProject, getSnapshot, onRemoteEvent, onConflict, onStatus, onConnection, onPresence, onPresenceConnection, diagnostics, canPublish = () => true }) {
         Object.assign(this, { getProject, getSnapshot, onRemoteEvent, onConflict, canPublish, onStatus: onStatus ?? (() => {}) });
+        Object.assign(this, { onPresence, onPresenceConnection, diagnostics });
         this.onConnection = onConnection ?? (() => {});
+        this.connectionCount = 0;
+        this.connectionEpoch = 0;
         this.clientId = crypto.randomUUID();
         this.requestNumber = 0;
         this.checkConnection = () => {
@@ -65,8 +68,27 @@ class ProjectCollabClient {
                 if (this.connected) return;
                 this.connected = true;
                 this.misses = 0;
-                client.subscribe('/user/queue/sync', (frame) => this.handleFrame(client, frame));
-                client.subscribe(`/topic/projects/${projectId}`, (frame) => this.handleFrame(client, frame));
+                const epoch = ++this.connectionEpoch;
+                const current = () => this.client === client && this.connected && this.connectionEpoch === epoch;
+                const sync = (frame) => { if (current()) this.handleFrame(client, frame); };
+                client.subscribe('/user/queue/sync', sync);
+                client.subscribe(`/topic/projects/${projectId}`, sync);
+                if (this.connectionCount++) this.diagnostics?.record('reconnect', 1);
+                if (this.onPresence) {
+                    try {
+                        client.subscribe(`/topic/projects/${projectId}/presence`, (frame) => {
+                            if (!current()) return;
+                            try {
+                                this.onPresence(JSON.parse(frame.body), this.frameBytes(frame.body));
+                            } catch { /* Malformed presence cannot interrupt project sync. */ }
+                        });
+                        this.onPresenceConnection?.((body) => {
+                            if (current()) client.publish({ destination: `/app/projects/${projectId}/presence`, body });
+                        });
+                    } catch {
+                        console.warn('JukeBox collaboration: presence subscription unavailable');
+                    }
+                }
                 this.requestState();
                 this.scheduleCheck();
             },
@@ -75,6 +97,9 @@ class ProjectCollabClient {
                 this.connected = false;
                 this.cancelStateRequest();
                 clearTimeout(this.checkTimer);
+                clearTimeout(this.ackTimer);
+                clearTimeout(this.retryTimer);
+                this.onPresenceConnection?.(null);
                 this.keepDraft();
                 this.status('Reconnecting');
             },
@@ -91,6 +116,13 @@ class ProjectCollabClient {
 
     disconnect() {
         this.keepDraft();
+        if (this.connected && this.onPresence) {
+            try {
+                this.client.publish({ destination: `/app/projects/${this.activeProjectId}/presence`,
+                    body: '{"type":"LEAVE"}' });
+            } catch { /* Disconnect events and leases also remove the participant. */ }
+        }
+        this.onPresenceConnection?.(null);
         const client = this.client;
         this.client = null;
         this.activeProjectId = null;
@@ -134,6 +166,7 @@ class ProjectCollabClient {
         this.status('Synchronizing');
         this.stateTimer = setTimeout(() => {
             this.cancelStateRequest();
+            this.diagnostics?.record('state reply timeout', 1);
             console.warn('JukeBox collaboration: state response timed out');
             if (++this.misses >= 3 && typeof this.client?.forceDisconnect === 'function') {
                 this.status('Reconnecting');
@@ -147,16 +180,44 @@ class ProjectCollabClient {
             baseRevision: this.inFlight ? null : this.getProject()?.version });
     }
 
+    frameBytes(body) {
+        return this.diagnostics?.enabled ? new TextEncoder().encode(body).length : 0;
+    }
+
+    applySnapshot(event, full) {
+        const diagnostics = this.diagnostics;
+        const start = diagnostics?.begin();
+        if (!start) return this.onRemoteEvent(event, full);
+        const phase = { renderMs: 0 };
+        diagnostics.applying = phase;
+        let applied;
+        try {
+            applied = this.onRemoteEvent(event, full);
+        } finally {
+            diagnostics.applying = null;
+            diagnostics.record('snapshot apply excluding canvas ms', Math.max(0, diagnostics.monotonic() - start.time - phase.renderMs));
+        }
+        if (applied === true) requestAnimationFrame(() => {
+            diagnostics.record('snapshot apply to animation frame ms', diagnostics.monotonic() - start.time);
+            diagnostics.sinceServer('edit server to animation frame ms', event.timing?.received ?? event.timestamp);
+            diagnostics.sinceServer('edit end to animation frame ms', event.timing?.estimatedServerStart);
+        });
+        return applied;
+    }
+
     send(message) {
         try {
+            const body = JSON.stringify(message);
+            if (this.diagnostics?.enabled) this.diagnostics.record('sync send bytes', this.frameBytes(body));
             this.client.publish({
                 destination: `/app/projects/${this.activeProjectId}/sync`,
-                body: JSON.stringify(message)
+                body
             });
         } catch {
             console.warn('JukeBox collaboration: socket write failed');
             this.connected = false;
             this.cancelStateRequest();
+            this.onPresenceConnection?.(null);
             this.keepDraft();
             this.status('Reconnecting');
             this.client?.forceDisconnect?.();
@@ -166,7 +227,7 @@ class ProjectCollabClient {
     applyRemote(event, full) {
         let result;
         try {
-            result = event.snapshot && this.onRemoteEvent(event, full);
+            result = event.snapshot && this.applySnapshot(event, full);
         } catch {
             result = false;
         }
@@ -195,8 +256,11 @@ class ProjectCollabClient {
     publish(type, targetId, payload) {
         const project = this.getProject();
         if (!project || project.role === 'VIEWER') return;
+        const start = this.diagnostics?.begin();
+        this.pendingServerStart = start ? this.diagnostics.serverNow() : null;
         const data = this.getSnapshot();
         this.pending = { type, targetId, payload, name: data.name, snapshot: JSON.stringify(data) };
+        if (start) this.diagnostics.record('snapshot encode ms', this.diagnostics.monotonic() - start.time);
         this.keepDraft();
         if (this.deferred?.event.revision > project.version) {
             this.conflict('A collaborator saved during a local edit.');
@@ -210,7 +274,11 @@ class ProjectCollabClient {
         if (!this.connected || this.awaitingState || this.blocked || this.inFlight || !this.pending || !this.canPublish()) return;
         this.inFlight = { ...this.pending, baseRevision: this.getProject().version };
         this.pending = null;
-        this.send({ ...this.inFlight, clientId: this.clientId });
+        this.editProbe = this.diagnostics?.begin();
+        const trace = this.editProbe ? { id: crypto.randomUUID(), estimatedServerStart: this.pendingServerStart ?? this.diagnostics.serverNow() } : undefined;
+        this.editTrace = trace?.id;
+        this.pendingServerStart = null;
+        this.send({ ...this.inFlight, clientId: this.clientId, trace });
         clearTimeout(this.ackTimer);
         if (this.inFlight && this.connected) {
             this.ackTimer = setTimeout(() => this.requestState(), 6000);
@@ -236,6 +304,12 @@ class ProjectCollabClient {
         try { event = JSON.parse(frame.body); } catch { return; }
         const project = this.getProject();
         if (!event || !project || event.projectId !== project.id) return;
+        if (this.diagnostics?.enabled) {
+            this.diagnostics.record('sync receive bytes', this.frameBytes(frame.body));
+            if (event.revision > project.version + 1) this.diagnostics.record('revision gap', event.revision - project.version - 1);
+            this.diagnostics.record('database transaction ms', event.timing?.databaseMs);
+            this.diagnostics.record('server before broadcast ms', event.timing?.serverMs);
+        }
         const privateReply = ['STATE_SNAPSHOT', 'CONFLICT', 'ERROR'].includes(event.type);
         if (!privateReply && !['NOTES_SYNC', 'TRACKS_SYNC', 'AUDIO_SYNC', 'SETTINGS_SYNC',
             'INSTRUMENTS_SYNC', 'FULL_SYNC', 'REST_SYNC'].includes(event.type)) return;
@@ -285,6 +359,10 @@ class ProjectCollabClient {
             return;
         }
         if (event.clientId === this.clientId && this.inFlight && event.snapshot === this.inFlight.snapshot) {
+            if (this.editTrace && this.editTrace === event.timing?.id && this.editProbe) {
+                this.diagnostics.record('edit durable acknowledgement rtt ms', this.diagnostics.monotonic() - this.editProbe.time);
+                this.editTrace = this.editProbe = null;
+            }
             project.version = event.revision;
             clearTimeout(this.ackTimer);
             this.inFlight = null;

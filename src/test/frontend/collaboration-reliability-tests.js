@@ -45,21 +45,39 @@ test('reconnect reconciles an accepted in-flight snapshot and preserves a newer 
     let snapshot = { notes: ['one'] };
     const applied = [];
     const conflicts = [];
+    const presence = [];
+    const presenceConnections = [];
+    const presenceTopic = `/topic/projects/${projectId}/presence`;
     const options = { getProject: () => project, getSnapshot: () => snapshot,
-        onRemoteEvent: (event) => applied.push(event), onConflict: (message) => conflicts.push(message) };
+        onRemoteEvent: (event) => applied.push(event), onConflict: (message) => conflicts.push(message),
+        onPresence: (frame) => presence.push(frame.type),
+        onPresenceConnection: (publish) => {
+            presenceConnections.push(publish);
+            publish?.('{"type":"JOIN"}');
+        } };
     const client = new Collab(options);
     client.connect(projectId);
     const ws = StompJs.sockets.at(-1);
     ws.options.onConnect();
+    assert.deepEqual([...ws.subscriptions.keys()], ['/user/queue/sync', `/topic/projects/${projectId}`, presenceTopic]);
+    const oldPresence = ws.subscriptions.get(presenceTopic);
+    oldPresence({ body: '{"type":"ROSTER"}' });
+    assert.deepEqual(presence, ['ROSTER']);
     ws.event({ type: 'STATE_SNAPSHOT', clientId: client.clientId, revision: 1 }, true);
     client.publish('NOTES_SYNC');
     const first = ws.sent.at(-1);
     assert.equal(first.baseRevision, 1);
     ws.options.onWebSocketClose();
+    assert.equal(presenceConnections.at(-1), null);
     snapshot = { notes: ['one', 'offline'] };
     client.publish('NOTES_SYNC');
     ws.options.onConnect();
     assert.equal(ws.sent.at(-1).type, 'REQUEST_STATE');
+    assert.equal(ws.sent.at(-2).type, 'JOIN');
+    assert.deepEqual([...ws.subscriptions.keys()], ['/user/queue/sync', `/topic/projects/${projectId}`, presenceTopic]);
+    oldPresence({ body: '{"type":"LEFT"}' });
+    ws.subscriptions.get(presenceTopic)({ body: '{"type":"ROSTER"}' });
+    assert.deepEqual(presence, ['ROSTER', 'ROSTER']);
     ws.event({ type: 'STATE_SNAPSHOT', clientId: client.clientId, revision: 2, snapshot: first.snapshot }, true);
     const next = ws.sent.at(-1);
     assert.equal(next.baseRevision, 2);

@@ -219,7 +219,7 @@ function edgePoint(id, field, threshold, res, points = "interpolate") {
     const dir = id % 2 ? "v" : "h"; // odd = vertical edge
     const cell = Math.floor(id / 2); // i * rows + j
     const i = Math.floor(cell/rows), j = cell % rows;
-    
+
     if (points === "midpoint") {
         return dir === "h" ? [(i + 0.5) * res, j * res] : [i * res, (j + 0.5) * res];
     }

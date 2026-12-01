@@ -38,6 +38,7 @@
 
         </div>
         <a class="button-link" href="/dashboard">Project Dashboard</a>
+        <div id="presenceAvatars" role="group" aria-label="Project collaborators" hidden></div>
         <details class="account-menu popup-menu">
             <summary>Account</summary>
             <nav class="popup-content" aria-label="Account actions">
@@ -137,6 +138,7 @@
             <div id="pianoSpacer"></div>
             <canvas id="pianoCanvas" aria-label="All Notes piano roll. Click or drag the ruler to set the precise paste and playback-start cursor. Click empty space to clear selection, or add a note when nothing is selected; click a note to select; Shift-click to toggle selection. Drag empty space to select, a note body to move, or an edge to resize."></canvas>
             <div id="laneControls" data-daw-controls role="group" aria-label="Track controls"></div>
+            <canvas id="presenceOverlay" width="0" height="0" aria-hidden="true"></canvas>
             <svg id="canvasMeshContainer" aria-hidden="true"></svg>
             <canvas id="contourCanvas" aria-hidden="true"></canvas>
         </div>
@@ -248,6 +250,7 @@
 <script src="/js/instruments/DrumMachine.js"></script>
 <script src="/js/DrumMachineUI.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/@stomp/stompjs@7.0.0/bundles/stomp.umd.min.js"></script>
+<script src="/js/SyncDiagnostics.js"></script>
 <script src="/js/ProjectCollabClient.js"></script>
 <script src="/js/sequencer/state.js"></script>
 <script src="/js/sequencer/track-ui.js"></script>
@@ -256,6 +259,7 @@
 <script src="/js/sequencer/viewport-ui.js"></script>
 <script src="/js/sequencer/history.js"></script>
 <script src="/js/sequencer/project-ui.js"></script>
+<script src="/js/sequencer/presence-ui.js"></script>
 <script src="/js/sequencer/transport-ui.js"></script>
 <script src="/js/sequencer/gestures.js"></script>
 <script src="/js/sequencer/mixer-ui.js"></script>
@@ -273,6 +277,8 @@
         .then(user => {
             const currentUser = document.getElementById('currentUser');
             if (user.authenticated) {
+                window.jukeboxUsername = user.username;
+                document.dispatchEvent(new Event('jukebox:identity'));
                 currentUser.textContent = `Signed in as ${user.username} (${user.role})`;
             } else {
                 currentUser.textContent = 'Not signed in';

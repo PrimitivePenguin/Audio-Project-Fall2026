@@ -54,7 +54,7 @@ export class ContourRegionCache {
 
         this.buildCount++;
         this.regions.push(region);
-        
+
         // 6. Package returns geometry = cache whatever is useful
         if (this.regions.length > this.capacity) this.regions.shift();
         return region;

@@ -7,6 +7,7 @@ import java.util.UUID;
 import org.springframework.beans.factory.ObjectProvider;
 
 import org.springframework.context.annotation.Configuration;
+import org.springframework.scheduling.annotation.EnableScheduling;
 import org.springframework.dao.DataAccessException;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.server.ServerHttpRequest;
@@ -35,6 +36,7 @@ import org.springframework.web.socket.server.standard.ServletServerContainerFact
 
 @Configuration
 @EnableWebSocketMessageBroker
+@EnableScheduling
 public class WebSocketConfig implements WebSocketMessageBrokerConfigurer {
     private final ProjectChannelInterceptor projectChannelInterceptor;
 
@@ -50,6 +52,7 @@ public class WebSocketConfig implements WebSocketMessageBrokerConfigurer {
 
     @Override
     public void configureMessageBroker(MessageBrokerRegistry config) {
+        config.setPreservePublishOrder(true);
         config.enableSimpleBroker("/topic", "/queue");
         config.setApplicationDestinationPrefixes("/app");
         config.setUserDestinationPrefix("/user");
@@ -59,6 +62,7 @@ public class WebSocketConfig implements WebSocketMessageBrokerConfigurer {
     public void registerStompEndpoints(StompEndpointRegistry registry) {
         // Spring defaults to same-origin requests. Forwarded headers preserve the
         // public HTTPS origin when Render terminates TLS before the servlet.
+        registry.setPreserveReceiveOrder(true);
         registry.addEndpoint("/ws")
                 .addInterceptors(new HttpSessionHandshakeInterceptor() {
                     @Override
@@ -100,7 +104,9 @@ public class WebSocketConfig implements WebSocketMessageBrokerConfigurer {
                 String sessionId = SimpMessageHeaderAccessor.getSessionId(message.getHeaders());
                 // Recheck the actual recipient even if its subscription predates revocation.
                 try {
-                    UUID projectId = UUID.fromString(destination.substring("/topic/projects/".length()));
+                    String project = destination.substring("/topic/projects/".length());
+                    int slash = project.indexOf('/');
+                    UUID projectId = UUID.fromString(slash < 0 ? project : project.substring(0, slash));
                     var user = users.getObject().getUsers().stream()
                             .filter(candidate -> candidate.getSession(sessionId) != null)
                             .findFirst().orElse(null);

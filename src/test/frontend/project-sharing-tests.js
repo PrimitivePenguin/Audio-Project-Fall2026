@@ -94,7 +94,9 @@ test('dashboard MIDI download does not duplicate an existing extension', async (
         if (url === '/api/projects/song') {
             return response({
                 name: 'My Song.mid',
-                projectData: JSON.stringify({ stepCount: 16, ppq: 480, tracks: [], notes: [] })
+                projectData: JSON.stringify({ stepCount: 16, ppq: 480,
+                    tracks: [{ id: 'piano', name: 'Piano', channel: 0, program: 0 }], notes: [],
+                    tempos: [{ ticks: 0, bpm: 120 }], timeSignatures: [{ ticks: 0, timeSignature: [4, 4] }] })
             });
         }
         throw new Error(`Unexpected request: ${url}`);
@@ -112,6 +114,7 @@ test('dashboard MIDI download does not duplicate an existing extension', async (
     const download = document.getElementById('projectList').children[0].children[1].children[1];
     await download.onclick();
     assert.equal(links[0].download, 'My Song.mid');
+    assert.match(document.getElementById('status').textContent, /^Downloaded/);
 });
 
 test('sharing distinguishes invite success from refresh failure and preserves role and removal request outcomes', async () => {

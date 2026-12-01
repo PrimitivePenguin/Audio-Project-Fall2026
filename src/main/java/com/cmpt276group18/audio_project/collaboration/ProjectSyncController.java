@@ -79,6 +79,8 @@ public class ProjectSyncController {
             return;
         }
 
+        long received = System.currentTimeMillis();
+        long start = System.nanoTime();
         try {
             Project updated = projectService.applySync(
                     projectId,
@@ -87,7 +89,15 @@ public class ProjectSyncController {
                     request.snapshot(),
                     request.baseRevision());
 
-            broadcast(updated, userId, request.clientId(), request.type(), request.targetId(), request.payload());
+            double databaseMs = (System.nanoTime() - start) / 1e6;
+            var trace = request.trace();
+            boolean traced = trace != null && trace.id() != null && trace.id().matches("[a-f0-9-]{36}");
+            Double senderStart = traced ? trace.estimatedServerStart() : null;
+            if (senderStart != null && (!Double.isFinite(senderStart) || Math.abs(received - senderStart) > 30000)) {
+                senderStart = null;
+            }
+            broadcast(updated, userId, request.clientId(), request.type(), request.targetId(), request.payload(),
+                    traced ? trace.id() : null, senderStart, received, databaseMs, start);
         } catch (ProjectVersionConflictException | OptimisticLockingFailureException conflict) {
             Project current = projectService.findReadable(projectId, userId)
                     .orElseThrow(() -> new ProjectNotFoundException("Project not found"));
@@ -120,14 +130,18 @@ public class ProjectSyncController {
     }
 
     public void broadcastRestSave(Project project, Integer userId, String clientId) {
-        broadcast(project, userId, clientId, "REST_SYNC", null, null);
+        broadcast(project, userId, clientId, "REST_SYNC", null, null, null, null, 0, 0, 0);
     }
 
-    private void broadcast(Project project, Integer userId, String clientId, String type, String targetId, Object payload) {
+    private void broadcast(Project project, Integer userId, String clientId, String type, String targetId, Object payload,
+                           String traceId, Double senderStart, long received, double databaseMs, long start) {
+        String username = projectService.displayName(userId);
+        var timing = traceId == null ? null : new ProjectSyncEvent.Timing(traceId, senderStart, received,
+                databaseMs, (System.nanoTime() - start) / 1e6);
         messagingTemplate.convertAndSend("/topic/projects/" + project.getId(),
-                new ProjectSyncEvent(project.getId(), userId, projectService.displayName(userId), clientId,
+                new ProjectSyncEvent(project.getId(), userId, username, clientId,
                         type, targetId, project.getVersion(), project.getName(), payload,
-                        project.getProjectData(), null, Instant.now().toEpochMilli()));
+                        project.getProjectData(), null, Instant.now().toEpochMilli(), timing));
     }
 
     private void sendPrivate(String userPrincipal, ProjectSyncEvent event) {

@@ -131,17 +131,23 @@ function release(image) {
 //
 // A cached image is reused only if it is compatible with the request (see paint and the
 // overlay's key): anything else is rejected and replaced, so an image made for old
-// settings or another zoom is never shown. Replaced images are closed.
+// settings or another zoom is never shown. Evicted/incompatible images are closed.
 //
 // options.createCanvas(width, height): makes an image to draw into (default: see above)
 // options.maxPixels: regions with images larger than this are drawn directly instead
+// options.capacity: number of recent regions retained (default 1 for existing callers)
+// options.maxCachePixels: total retained pixels, counting base and highlight separately
 export function createRegionRasterizer({
     createCanvas = defaultCreateCanvas(),
     maxPixels = MAX_BITMAP_PIXELS,
+    capacity = 1,
+    maxCachePixels = 2 * MAX_BITMAP_PIXELS,
 } = {}) {
     // { key, region: { x, y, width, height }, ratio, width, height, base, hi, source }
     // source: the region object the images were made from (paint's compatibility check)
     let cached = null;
+    let entries = [];  // least recently used first; includes the active entry
+    let hits = 0;
     let renders = 0;     // images stroked here (for tests and benchmarks)
     let rejects = 0;     // cached images thrown away as incompatible
 
@@ -161,23 +167,64 @@ export function createRegionRasterizer({
         return { base, hi: highlight };
     }
 
-    // Takes images made elsewhere (e.g. the worker's ImageBitmaps) as the cached ones,
-    // closing the images they replace.
+    const pixelsOf = (entry) => entry.width * entry.height * (entry.hi ? 2 : 1);
+    const cachePixels = () => entries.reduce((total, entry) => total + pixelsOf(entry), 0);
+    function trim() {
+        // Keep the active region even if a caller sets a budget smaller than one pair.
+        while (entries.length > 1 && (entries.length > capacity || cachePixels() > maxCachePixels)) {
+            const old = entries.shift();
+            release(old.base); release(old.hi);
+        }
+    }
+
+    // Takes images made elsewhere (e.g. the worker's ImageBitmaps). Recent compatible
+    // regions stay available for reverse scrolling, subject to both count and pixel limits.
     // entry: { key, region: { x, y, width, height }, ratio, base, hi }
-    function adopt({ key, region, ratio, base, hi = null, source = null }) {
-        const old = cached;
-        const { width, height } = imageSize(region, ratio);
-        cached = { key, region: { x: region.x, y: region.y, width: region.width, height: region.height },
-            ratio, width, height, base, hi, source };
-        if (old) {
+    function adopt({ key, region, ratio, base, hi = null, source = null, activate = true }) {
+        const previous = cached;
+        entries = entries.filter((old) => {
+            const sameRegion = ['x', 'y', 'width', 'height'].every((k) => old.region[k] === region[k]);
+            if (old.key === key && old.ratio === ratio && !sameRegion) return true;
             if (old.base !== base) release(old.base);
             if (old.hi !== hi) release(old.hi);
+            return false;
+        });
+        const { width, height } = imageSize(region, ratio);
+        const entry = { key, region: { x: region.x, y: region.y, width: region.width, height: region.height },
+            ratio, width, height, base, hi, source };
+        entries.push(entry);
+        if (!activate && entries.includes(previous)) {
+            // Keep the currently displayed image most recent, even when a late
+            // worker result is worth retaining for a future reverse scroll.
+            entries.splice(entries.indexOf(previous), 1);
+            entries.push(previous);
+            cached = previous;
+        } else cached = entry;
+        trim();
+    }
+
+    // Select the cached region with the best visible coverage. Prefer the active entry
+    // on ties so overlapping regions do not alternate on every frame.
+    function select(key, bounds) {
+        const overlap = ({ region: r }) => Math.max(0, Math.min(r.x + r.width, bounds.right) - Math.max(r.x, bounds.left)) *
+            Math.max(0, Math.min(r.y + r.height, bounds.bottom) - Math.max(r.y, bounds.top));
+        let best = cached?.key === key ? cached : null;
+        for (const entry of entries) {
+            if (entry.key === key && (!best || overlap(entry) > overlap(best))) best = entry;
         }
+        if (best && best !== cached) {
+            hits++;
+            entries.splice(entries.indexOf(best), 1);
+            entries.push(best);
+            cached = best;
+        }
+        return best;
     }
 
     // Drops (and closes) the cached images.
     function clear() {
-        if (cached) { release(cached.base); release(cached.hi); }
+        for (const entry of entries) { release(entry.base); release(entry.hi); }
+        entries = [];
         cached = null;
     }
 
@@ -193,6 +240,10 @@ export function createRegionRasterizer({
         ctx.clearRect(0, 0, canvasWidth, canvasHeight);
         if (!cached) return false;
         const { region, base, hi } = cached;
+        // A disjoint jump may keep this entry for a reverse scroll while the worker
+        // catches up. The canvas is already clear; avoid submitting invisible images.
+        if (region.x + region.width <= view.offsetX || region.x >= view.offsetX + view.width ||
+            region.y + region.height <= view.offsetY || region.y >= view.offsetY + view.height) return false;
         ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
 
         const localRects = rects.map((rect) => ({ ...rect, x: rect.x - region.x, y: rect.y - region.y }));
@@ -263,17 +314,21 @@ export function createRegionRasterizer({
         if (!cached.hi && rects.some((rect) => !rect.opaque)) {
             cached.hi = renderLayer(createCanvas, region, ratio, args.colorlist, args);
             renders++;
+            trim();
         }
         blit(canvas, options);
         return canvas;
     }
 
     return {
-        paint, render, adopt, blit, clear, canHold,
+        paint, render, adopt, select, blit, clear, canHold,
         // The cached entry (read-only use): { key, region, ratio, width, height, base, hi }
         get entry() { return cached; },
         get renders() { return renders; },
         get rejects() { return rejects; },
+        get cacheEntries() { return entries.length; },
+        get cachePixels() { return cachePixels(); },
+        get cacheHits() { return hits; },
         // Counts an image the caller threw away as incompatible (e.g. a stale worker reply).
         countReject() { rejects++; },
     };

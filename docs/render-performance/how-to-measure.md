@@ -33,12 +33,13 @@ How the page and worker talk (`canvas_overlay.js` and `contour_worker.js`):
 
 - `build` (page → worker): `{ type: "build", jobId, key, view, songSize, args, ratio }`. The worker plans the region, fills the noise, builds the paths, strokes a base and a highlight image and turns them into ImageBitmaps.
 - `built` (worker → page): `{ type: "built", jobId, key, region: { x, y, width, height } | null, ratio, base, hi }`, with the bitmaps in the transfer list (moved, not copied). Sent for every build, also when nothing was made.
-- Prefetch: when the view comes within `prefetchPx` (default 96, half the margin) of the cached region's edge, one build is sent for a region around the current view. It is sent once per cached region.
-- Until the bitmaps arrive, the old images keep being drawn (the margin still covers the view). Only if the view leaves the old region completely is the region built once on the page.
+- Prefetch: the normal edge threshold is `prefetchPx` (96 px). Motion extends the threshold and requested region in the direction of travel. Lookahead is horizontal speed times (smoothed worker round-trip time + build interval), capped at 768 px; it expires after 150 ms without horizontal movement. The actual viewport remains included. Expansion is reduced until it fits the geometry and device-pixel budgets.
+- Until the bitmaps arrive, compatible images are copied at their correct song coordinates. Uncovered areas stay clear. Even completely disjoint scroll jumps stay asynchronous with a healthy worker. Initial paint, changed settings/DPR, unsupported workers, and oversized-image fallback still use the page.
 - Request identity: each build carries a `jobId` from the rate gate; only the reply with the running `jobId` frees the slot, and only its bitmaps can be used.
-- Newest only + interval + wakeup: a build always uses the view at the moment it's sent; builds are `buildIntervalMs` apart (default 16 ms), and a request that isn't due yet is sent by one timer.
-- Reject incompatible images: a reply for another `key` (settings, song size or zoom changed meanwhile), or one that covers less of the view than the current images, is closed and dropped.
-- Free memory: replaced and rejected bitmaps are closed (`ImageBitmap.close()`).
+- Newest only + interval + wakeup: one running build and one pending desire to update, never a queue of old viewports. Requests use the latest view when sent and are at least `buildIntervalMs` apart (16 ms). Each completion schedules a paint to recheck coverage, so the final view finishes after scrolling stops. Identical prefetch is suppressed only if the visible area is covered.
+- Reject incompatible images: unknown/duplicate job IDs and replies for another pixel key (geometry settings, colors, song size, or DPR) are closed. A compatible result replaces the active region only if it gives at least as much visible coverage; otherwise it can remain in the bounded cache for a reverse scroll.
+- Image cache: up to three regions including the active one, with a total budget of `2 * 4096 * 4096` pixels counting base and highlight separately (128 MiB of raw RGBA pixels). Large regions reduce the effective capacity. This is a retained-image estimate, not total browser/GPU memory or worker temporaries. Evicted, incompatible, duplicate, and destroyed bitmaps are closed.
+- Recovery: constructor/posting errors, worker errors, message decoding errors, unusable replies, or a build exceeding `workerTimeoutMs` (2 seconds) terminate the worker and schedule synchronous fallback. Destruction cancels timers and prevents queued paints/late replies from recreating resources.
 
 ### Automated (Node)
 
@@ -48,11 +49,13 @@ How the page and worker talk (`canvas_overlay.js` and `contour_worker.js`):
 |---|---|
 | a null region … clears the canvas and draws nothing | `rasterizeEndpoint` with `region: null` resizes for the pixel ratio and clears, with no `stroke` |
 | canvas contour with a worker: the page keeps its canvas … | `init` is sent; the first region is built on the page (base + highlight); the visible canvas is only copied into (`drawImage`, never `stroke`); scrolling inside the region makes no new images |
-| prefetch: near the region edge one build is sent … | one `build` per region, not per frame, with the view at send time; the reply's region becomes the cached one and its bitmap is drawn; a duplicate reply is closed; replaced bitmaps are closed |
+| prefetch and directional lookahead | bounded forward/backward expansion includes the real viewport; sample limits are respected; duplicates close; recent compatible images are retained |
 | worker build slot: stale jobIds and replies for old settings … | an unknown `jobId` is closed and doesn't free the slot; after a colour change, the old reply is closed and counted as rejected |
-| a view that leaves the cached region completely … | a jump far away builds once on the page, then copies again |
+| rapid disjoint scrolling | 101 jumps cause zero additional main-thread builds; one in-flight request is followed by the final viewport, skipping intermediate positions |
 | worker build slot: a request that is not due yet … | interval + wakeup: a request inside the interval is sent by the timer, with the latest view |
-| worker build slot: a worker error frees the slot … | `onerror` frees the slot and allows a new request |
+| worker failure and cleanup | errors, empty/malformed replies, timeout and blocked startup recover without another scroll; destruction releases images and ignores late replies |
+| reverse scrolling, partial replies and boundaries | cached images are reused; partial coverage triggers catch-up; resting at song edges does not cause endless prefetch |
+| image LRU | entry and pixel budgets evict older images; recently reused regions survive; changed styles release incompatible entries |
 | without a worker the image cache still works … | `useWorker: false`: no worker; copied while inside the region, rebuilt on the page past its edge |
 | contour worker: build replies with the region and two transferred ImageBitmaps … | the worker's `onmessage` called directly: a `built` reply with the region rectangle (no paths), bitmaps in the transfer list at the right size; `region: null` for an invalid view or without `OffscreenCanvas`; always the `jobId` |
 | image cache: scrolling inside a region copies … | with a fake `OffscreenCanvas`: lines are stroked into an image once per region; later paints only `drawImage`; the highlight image is made only once a note is pressed |
@@ -62,6 +65,66 @@ How the page and worker talk (`canvas_overlay.js` and `contour_worker.js`):
 These don't start a real thread or make real ImageBitmaps. That part needs the browser checks below.
 
 How the tests fake the browser: they set globals before importing a module (`window`, `requestAnimationFrame`, `Worker`, `Path2D`, `self`), use a recording 2D context (a `Proxy` that logs each method call), and remove `global.Worker` afterwards. Node loads each module once, so `global.self` must exist before `contour_worker.js` is first imported: it assigns `self.onmessage` at load time.
+
+### Repeatable horizontal-scroll benchmark
+
+Run from the repository root:
+
+```powershell
+node src/test/frontend/contour-frame-benchmark.cjs --scenario=scroll --baseline
+```
+
+Open the printed URL, keep the tab foreground, and close DevTools. This serves local
+static files and needs neither the Java server nor database/R2 credentials. It runs
+120 frames moving right, reversing, and jumping between distant positions. With
+`--baseline`, it first reads the committed HEAD modules using `git show`, without
+changing the checkout. It then runs the working tree with the worker disabled and
+enabled. All modes use the same seeded contour and sequence of positions.
+
+Optional arguments: `--w=1280 --h=720 --res=5 --levels=10 --updates=240`.
+Without `--baseline`, only the two working-tree modes run. The original animation
+benchmark remains the default without `--scenario=scroll`. HEAD is a useful
+before-change baseline only while these changes are uncommitted.
+
+The JSON reports median/p95 frame intervals, long tasks if supported, main-thread
+geometry builds during scrolling, worker requests, cache hits, peak retained image
+pixels converted to MiB, and time to finish the last viewport. Older revisions use
+their two-images-per-build render counter and report unavailable metrics as null.
+A healthy enabled worker should report zero main-thread scroll builds, no fallback,
+and `complete: true`. Judge frame times independently: worker/GPU transfer and
+compositing still cost time, so moving geometry off the page does not guarantee FPS.
+
+Repeat runs on the same machine/browser/display and power settings. The older
+geometry and animation benchmarks do not exercise this scrolling path. Test the
+actual editor during audio playback separately; this isolated benchmark contains
+neither notes nor the audio engine.
+
+#### Local verification, 2026-11-30
+
+Baseline: committed `579a6de`, worker enabled. Same 120-position sequence at
+1280x720, res 10, 10 levels, DPR 1.5, in VS Code's integrated Chromium browser
+(Chrome 150 / Electron 43). Final run:
+
+| Metric | Original worker | Current, worker off | Current, worker on |
+|---|---:|---:|---:|
+| Main-thread builds during scrolling | 40 | 80 | 0 |
+| Median frame interval (ms) | 133.47 | 66.74 | 149.97 |
+| p95 frame interval (ms) | 250.34 | 199.98 | 249.72 |
+| Final viewport catch-up (ms) | 73.83 | 32.95 | 33.22 |
+| Fully completed | yes | yes | yes |
+
+The current worker run had no fallback, 38 image-cache hits and an estimated
+119.78 MiB peak of retained RGBA image pixels. The useful verified improvement is
+eliminating synchronous scroll builds and reusing completed images. Frame timings
+varied between runs and this final run did not improve median/p95 overall; it does
+not establish an FPS gain. Test in the target standalone browser before drawing a
+broader performance conclusion. This run did not measure audio playback or input
+latency.
+
+Automated verification: 33 render-performance tests and 40 contour/Perlin tests
+passed. All four geometry benchmark checksums matched the values below, and the
+existing Node render benchmark completed. Node's pre-existing typeless-module
+warning remains unrelated to these changes.
 
 ### Manual (browser)
 

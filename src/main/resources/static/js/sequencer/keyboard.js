@@ -128,8 +128,36 @@ function createKeyboard(editorState, actions) {
             label: 'Arrow Down in Length',
             description: 'Shorten each selected note by one step',
             action: () => actions.adjustLength(-1)
+        },
+        {
+            key: 'j',
+            modifier: true,
+            label: 'Cmd/Ctrl+J',
+            description: 'Fill chord (root position) from selected note',
+            action: () => actions.fillChordForSelectedNote(1)
+        },
+        {
+            key: 'k',
+            modifier: true,
+            label: 'Cmd/Ctrl+K',
+            description: 'Fill chord (1st inversion) from selected note',
+            action: () => actions.fillChordForSelectedNote(2)
+        },
+        {
+            key: 'l',
+            modifier: true,
+            label: 'Cmd/Ctrl+L',
+            description: 'Fill chord (2nd inversion) from selected note',
+            action: () => actions.fillChordForSelectedNote(3)
+        },
+        {
+            key: 'p',
+            modifier: true,
+            label: 'Cmd/Ctrl+P',
+            description: 'fill octave from selected note',
+            action: () => actions.fillChordForSelectedNote(4)
         }
-    ];
+        ];
 
     const mouseControls = [
         ['Track order / deletion', 'Drag the left grip in Tracks to an insertion line; release to reorder. Escape or pointer cancellation cancels. Delete names the active track, confirms nonempty tracks, requires Stop and protects the last track. Track order and deletion support Undo/Redo.'],

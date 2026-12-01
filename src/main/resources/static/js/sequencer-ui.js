@@ -1,5 +1,5 @@
 const initializeSequencer = (() => {
-    let initialization;
+    let initialization; 
     return (options) => {
         if (initialization) return initialization;
         let resolve;
@@ -86,6 +86,7 @@ async function startSequencer({
         createMixerUI,
         createExportUI,
         createAutomationUI,
+        createChord,
         createKeyboard,
         createDockLayout,
     ]) {

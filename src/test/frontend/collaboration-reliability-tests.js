@@ -327,3 +327,102 @@ test('an active gesture defers remote state and committing it preserves a confli
     assert.equal(draft.snapshot, '{"name":"Local edit"}');
     assert.equal(ws.sent.length, 1);
 });
+
+test('a conflicted editor can resume from authoritative state and retain the local draft', () => {
+    const StompJs = transport();
+    const localStorage = storage();
+    const project = { id: projectId, version: 1, role: 'EDITOR' };
+    let snapshot = { notes: ['editor'] };
+    const scope = vm.createContext({ crypto, localStorage, sessionStorage: storage(), setTimeout, clearTimeout,
+        console, window: { StompJs, location: { protocol: 'https:', host: 'jukebox.test' } } });
+    const Collab = vm.runInContext(source + '\nProjectCollabClient', scope);
+    const client = new Collab({ getProject: () => project, getSnapshot: () => snapshot,
+        onRemoteEvent(event) { snapshot = JSON.parse(event.snapshot); return true; }, onConflict() {} });
+    client.connect(project.id);
+    const ws = StompJs.sockets[0];
+    ws.options.onConnect();
+    const state = (revision, notes) => ws.event({ type: 'STATE_SNAPSHOT', clientId: client.clientId,
+        targetId: ws.sent.at(-1).targetId, revision, snapshot: JSON.stringify({ notes }) }, true);
+    state(1, []);
+    client.publish('NOTES_SYNC', 'editor');
+    ws.event({ type: 'CONFLICT', clientId: client.clientId, revision: 2,
+        snapshot: '{"notes":["owner"]}' }, true);
+    client.requestState();
+    assert.equal(ws.sent.at(-1).type, 'REQUEST_STATE');
+    state(3, ['owner', 'later']);
+    client.resumeFromServer();
+    state(3, ['owner', 'later']);
+    assert.equal(client.blocked, false);
+    assert.equal(project.version, 3);
+    assert.deepEqual(snapshot.notes, ['owner', 'later']);
+    assert.equal(client.readArchivedDrafts()[0].snapshot, '{"notes":["editor"]}');
+    snapshot.notes.push(...JSON.parse(client.readArchivedDrafts()[0].snapshot).notes);
+    client.publish('NOTES_SYNC', 'new');
+    assert.equal(ws.sent.at(-1).baseRevision, 3);
+    assert.deepEqual(JSON.parse(ws.sent.at(-1).snapshot).notes, ['owner', 'later', 'editor']);
+    client.disconnect();
+});
+
+test('a correlated acknowledgement settles an edit even when a newer peer broadcast arrives first', () => {
+    const StompJs = transport();
+    const project = { id: projectId, version: 1, role: 'EDITOR' };
+    const applied = [];
+    const scope = vm.createContext({ crypto, localStorage: storage(), sessionStorage: storage(),
+        setTimeout, clearTimeout, console, window: { StompJs, location: { protocol: 'https:', host: 'jukebox.test' } } });
+    const Collab = vm.runInContext(source + '\nProjectCollabClient', scope);
+    const client = new Collab({ getProject: () => project, getSnapshot: () => ({ notes: ['editor'] }),
+        onRemoteEvent(event) { applied.push(event.revision); return true; },
+        onConflict() { assert.fail('An acknowledged edit does not require conflict recovery'); } });
+    client.connect(project.id);
+    const ws = StompJs.sockets[0];
+    ws.options.onConnect();
+    const deliverState = (revision, snapshot) => ws.event({ type: 'STATE_SNAPSHOT', revision, snapshot,
+        clientId: client.clientId, targetId: ws.sent.at(-1).targetId }, true);
+    deliverState(1);
+    client.publish('NOTES_SYNC', 'editor');
+    const request = ws.sent.at(-1);
+    ws.event({ type: 'NOTES_SYNC', revision: 3, snapshot: '{"notes":["editor","owner"]}' });
+    assert.equal(ws.sent.at(-1).type, 'REQUEST_STATE');
+    ws.event({ type: 'ACK', clientId: client.clientId, revision: 2, timing: { id: 'different' } }, true);
+    assert.equal(client.inFlight.snapshot, request.snapshot);
+    ws.event({ type: 'ACK', clientId: client.clientId, revision: 2, timing: { id: request.trace.id } }, true);
+    assert.equal(client.inFlight, null);
+    assert.equal(client.readDraft(), null);
+    assert.deepEqual(applied, [3]);
+    deliverState(2, request.snapshot);
+    assert.equal(project.version, 3);
+    assert.deepEqual(applied, [3]);
+    client.disconnect();
+});
+
+test('editor downgrade preserves local work and resumes read-only from the saved revision', () => {
+    const StompJs = transport();
+    const project = { id: projectId, version: 1, role: 'EDITOR' };
+    const status = [];
+    const scope = vm.createContext({ crypto, localStorage: storage(), sessionStorage: storage(),
+        setTimeout, clearTimeout, console, window: { StompJs, location: { protocol: 'https:', host: 'jukebox.test' } } });
+    const Collab = vm.runInContext(source + '\nProjectCollabClient', scope);
+    const client = new Collab({ getProject: () => project, getSnapshot: () => ({ notes: ['local'] }),
+        onConnection: (message) => status.push(message), onRemoteEvent: () => true, onConflict() {} });
+    client.connect(project.id);
+    const ws = StompJs.sockets[0];
+    ws.options.onConnect();
+    const state = (payload, revision) => ws.event({ type: 'STATE_SNAPSHOT', clientId: client.clientId,
+        targetId: ws.sent.at(-1).targetId, revision, payload, snapshot: '{"notes":["owner"]}' }, true);
+    state('EDITOR', 1);
+    client.publish('NOTES_SYNC', 'local');
+    client.requestState();
+    state('VIEWER', 2);
+    assert.equal(project.role, 'VIEWER');
+    assert.equal(client.blocked, true);
+    client.resumeFromServer();
+    state('VIEWER', 2);
+    assert.equal(client.blocked, false);
+    assert.equal(project.version, 2);
+    assert.match(status.at(-1), /Read-only/);
+    const sends = ws.sent.length;
+    client.publish('NOTES_SYNC', 'blocked');
+    assert.equal(ws.sent.length, sends);
+    assert.equal(client.readArchivedDrafts()[0].snapshot, '{"notes":["local"]}');
+    client.disconnect();
+});

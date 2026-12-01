@@ -15,6 +15,8 @@ import org.springframework.messaging.handler.annotation.DestinationVariable;
 import org.springframework.messaging.handler.annotation.Header;
 import org.springframework.messaging.handler.annotation.MessageMapping;
 import org.springframework.messaging.simp.SimpMessagingTemplate;
+import org.springframework.messaging.simp.SimpMessageHeaderAccessor;
+import org.springframework.messaging.simp.SimpMessageType;
 import org.springframework.stereotype.Controller;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.web.socket.messaging.SessionDisconnectEvent;
@@ -23,6 +25,7 @@ import com.cmpt276group18.audio_project.service.ProjectService;
 
 @Controller
 public class ProjectPresence {
+    static final String POINTER_HEADER = "jukeboxPointerFrame";
     static final int MAX_IDS = 96;
     private static final int MAX_SESSIONS = 24;
     private static final long EXPIRY_MS = 30000;
@@ -194,7 +197,15 @@ public class ProjectPresence {
     }
 
     private void publish(UUID project, Frame frame) {
-        broker.convertAndSend("/topic/projects/" + project + "/presence", frame);
+        String destination = "/topic/projects/" + project + "/presence";
+        if ("POINTER".equals(frame.type())) {
+            var headers = SimpMessageHeaderAccessor.create(SimpMessageType.MESSAGE);
+            headers.setHeader(POINTER_HEADER, true);
+            headers.setLeaveMutable(true);
+            broker.convertAndSend(destination, frame, headers.getMessageHeaders());
+        } else {
+            broker.convertAndSend(destination, frame);
+        }
     }
 
     static boolean valid(Update update) {

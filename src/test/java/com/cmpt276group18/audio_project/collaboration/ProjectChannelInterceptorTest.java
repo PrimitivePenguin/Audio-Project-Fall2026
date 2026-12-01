@@ -63,8 +63,8 @@ class ProjectChannelInterceptorTest {
         when(projects.roleForUser(PROJECT, 99)).thenThrow(new ProjectAccessException("No access"));
         assertThrows(ProjectAccessException.class,
                 () -> interceptor.preSend(frame(StompCommand.SUBSCRIBE, TOPIC, 99), null));
-        assertThrows(ProjectAccessException.class,
-                () -> interceptor.preSend(frame(StompCommand.SEND, SYNC, 99), null));
+        // ProjectSyncController returns a correlated denial for an authenticated SEND.
+        accepts(StompCommand.SEND, SYNC, 99);
         assertThrows(ProjectAccessException.class,
                 () -> interceptor.preSend(frame(StompCommand.SUBSCRIBE, "/user/queue/sync", null), null));
         assertThrows(ProjectAccessException.class,

@@ -8,7 +8,11 @@ import java.net.http.HttpResponse;
 import java.time.Duration;
 import java.util.UUID;
 import java.util.Optional;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 
@@ -16,6 +20,7 @@ import jakarta.servlet.http.HttpSession;
 
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.boot.autoconfigure.ImportAutoConfiguration;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.web.server.LocalServerPort;
@@ -25,6 +30,9 @@ import org.springframework.boot.webmvc.autoconfigure.WebMvcAutoConfiguration;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Import;
 import org.springframework.messaging.converter.JacksonJsonMessageConverter;
+import org.springframework.messaging.Message;
+import org.springframework.messaging.MessageChannel;
+import org.springframework.messaging.MessageHandler;
 import org.springframework.messaging.simp.SimpMessageHeaderAccessor;
 import org.springframework.messaging.simp.SimpMessageType;
 import org.springframework.messaging.simp.broker.SimpleBrokerMessageHandler;
@@ -34,6 +42,8 @@ import org.springframework.messaging.simp.stomp.StompSession;
 import org.springframework.messaging.simp.stomp.StompSessionHandlerAdapter;
 import org.springframework.messaging.simp.user.UserDestinationResolver;
 import org.springframework.messaging.support.MessageBuilder;
+import org.springframework.messaging.support.ExecutorChannelInterceptor;
+import org.springframework.messaging.support.ExecutorSubscribableChannel;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -57,6 +67,8 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.clearInvocations;
+import static org.mockito.Mockito.mockingDetails;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -89,6 +101,7 @@ class ProjectWebSocketIntegrationTest {
     @Autowired SimpleBrokerMessageHandler broker;
     @Autowired UserDestinationResolver userDestinations;
     @Autowired ProjectSyncController syncController;
+    @Autowired @Qualifier("clientOutboundChannel") ExecutorSubscribableChannel outbound;
 
     @Test
     void editorUpdatesReachViewerAndViewerCanOnlyRequestState() throws Exception {
@@ -181,6 +194,227 @@ class ProjectWebSocketIntegrationTest {
         } finally {
             client.stop();
         }
+    }
+
+    @Test
+    void privateRepliesReachTheRequestingTabWhenBothTabsUseTheSameAccount() throws Exception {
+        UUID id = UUID.randomUUID();
+        var project = new Project("Song", 81, "{}");
+        ReflectionTestUtils.setField(project, "id", id);
+        ReflectionTestUtils.setField(project, "version", 0L);
+        when(projects.findById(id)).thenReturn(Optional.of(project));
+        when(collaborators.findByProjectIdAndUserId(id, 81))
+                .thenReturn(Optional.of(new ProjectCollaborator(id, 81, ProjectRole.OWNER, null)));
+        var client = newClient();
+        try {
+            String cookie = sessionCookie(81);
+            var first = connect(client, cookie, localOrigin(), null);
+            var second = connect(client, cookie, localOrigin(), null);
+            var firstReplies = new EventQueue();
+            var secondReplies = new EventQueue();
+            first.subscribe("/user/queue/sync", firstReplies);
+            second.subscribe("/user/queue/sync", secondReplies);
+            await().atMost(Duration.ofSeconds(5)).until(() -> {
+                var targets = userDestinations.resolveDestination(messageFor("/user/81/queue/sync"));
+                return targets != null && targets.getTargetDestinations().size() == 2 &&
+                        targets.getTargetDestinations().stream().allMatch(this::hasSubscription);
+            });
+            String sync = "/app/projects/" + id + "/sync";
+            first.send(sync, new ProjectSyncRequest("tab-one", "REQUEST_STATE", "state-1", null, null, null, null));
+            second.send(sync, new ProjectSyncRequest("tab-two", "REQUEST_STATE", "state-1", null, null, null, null));
+            assertEquals("tab-one", firstReplies.next().clientId());
+            assertEquals("tab-two", secondReplies.next().clientId());
+            assertEquals(null, firstReplies.events.poll(150, TimeUnit.MILLISECONDS));
+            assertEquals(null, secondReplies.events.poll(150, TimeUnit.MILLISECONDS));
+            first.disconnect();
+            second.disconnect();
+        } finally {
+            client.stop();
+        }
+    }
+
+    @Test
+    void ownerAndEditorExchangeOneHundredPairsAndContinueUnderCursorTraffic() throws Exception {
+        UUID id = UUID.randomUUID();
+        var project = new Project("Song", 61, "{\"notes\":[]}");
+        ReflectionTestUtils.setField(project, "id", id);
+        ReflectionTestUtils.setField(project, "version", 0L);
+        when(projects.findById(id)).thenReturn(Optional.of(project));
+        when(collaborators.findByProjectIdAndUserId(id, 61))
+                .thenReturn(Optional.of(new ProjectCollaborator(id, 61, ProjectRole.OWNER, null)));
+        when(collaborators.findByProjectIdAndUserId(id, 62))
+                .thenReturn(Optional.of(new ProjectCollaborator(id, 62, ProjectRole.EDITOR, 61)));
+        when(projects.saveAndFlush(project)).thenAnswer(invocation -> {
+            ReflectionTestUtils.setField(project, "version", project.getVersion() + 1);
+            return project;
+        });
+        String topic = "/topic/projects/" + id;
+        String endpoint = "/app/projects/" + id;
+        String ownerCookie = sessionCookie(61);
+        String editorCookie = sessionCookie(62);
+        var client = newClient();
+        var queueProbe = new OutboundQueueProbe(topic);
+        outbound.addInterceptor(queueProbe);
+        try {
+            var owner = connect(client, ownerCookie, localOrigin(), null);
+            var editor = connect(client, editorCookie, localOrigin(), null);
+            var ownerUpdates = new EventQueue();
+            var editorUpdates = new EventQueue();
+            var ownerReplies = new EventQueue();
+            var editorReplies = new EventQueue();
+            owner.subscribe(topic, ownerUpdates);
+            editor.subscribe(topic, editorUpdates);
+            owner.subscribe("/user/queue/sync", ownerReplies);
+            editor.subscribe("/user/queue/sync", editorReplies);
+            var ownerPresence = presenceQueue(owner, topic + "/presence");
+            var editorPresence = presenceQueue(editor, topic + "/presence");
+            await().atMost(Duration.ofSeconds(5)).until(() ->
+                    broker.getSubscriptionRegistry().findSubscriptions(messageFor(topic)).size() == 2 &&
+                    broker.getSubscriptionRegistry().findSubscriptions(messageFor(topic + "/presence")).size() == 2 &&
+                    hasPrivateSubscription(61) && hasPrivateSubscription(62));
+            for (var session : List.of(owner, editor)) {
+                session.send(endpoint + "/presence", new ProjectPresence.Update("JOIN", null, "piano", null,
+                        null, List.of(), List.of(), null, null));
+                assertNotNull(ownerPresence.poll(5, TimeUnit.SECONDS));
+                assertNotNull(editorPresence.poll(5, TimeUnit.SECONDS));
+            }
+
+            List<Double> editLatency = new ArrayList<>();
+            long revision = 0;
+            for (int i = 0; i < 100; i++) {
+                editLatency.add(exchange(owner, "owner", endpoint, revision++, ownerReplies, ownerUpdates, editorUpdates));
+                editLatency.add(exchange(editor, "editor", endpoint, revision++, editorReplies, ownerUpdates, editorUpdates));
+            }
+
+            clearInvocations(collaborators);
+            int seconds = Integer.getInteger("jukebox.collaboration.stressSeconds", 3);
+            var cursorLatency = new ArrayList<Double>();
+            var stateLatency = new ArrayList<Double>();
+            long started = System.nanoTime();
+            for (int i = 0; i < seconds * 18; i++) {
+                long remaining = started + i * 1_000_000_000L / 18 - System.nanoTime();
+                if (remaining > 0) TimeUnit.NANOSECONDS.sleep(remaining);
+                long sent = System.nanoTime();
+                boolean switchTrack = i % 18 == 0;
+                var update = new ProjectPresence.Update(switchTrack ? "STATE" : "POINTER", null,
+                        "piano", switchTrack ? "track-" + i : null, new ProjectPresence.Pointer(i, 60, null, null),
+                        switchTrack ? List.of() : null, switchTrack ? List.of() : null, null, null);
+                owner.send(endpoint + "/presence", update);
+                editor.send(endpoint + "/presence", update);
+                if (switchTrack) {
+                    editLatency.add(exchange(owner, "owner", endpoint, revision++, ownerReplies, ownerUpdates, editorUpdates));
+                    editLatency.add(exchange(editor, "editor", endpoint, revision++, editorReplies, ownerUpdates, editorUpdates));
+                    long requestStart = System.nanoTime();
+                    editor.send(endpoint + "/sync", new ProjectSyncRequest("editor", "REQUEST_STATE",
+                            "state-" + i, revision, null, null, null));
+                    assertEquals(revision, editorReplies.next().revision());
+                    stateLatency.add((System.nanoTime() - requestStart) / 1e6);
+                }
+                for (int delivery = 0; delivery < 2; delivery++) {
+                    assertNotNull(ownerPresence.poll(5, TimeUnit.SECONDS));
+                    assertNotNull(editorPresence.poll(5, TimeUnit.SECONDS));
+                }
+                cursorLatency.add((System.nanoTime() - sent) / 1e6);
+            }
+            long authorizations = mockingDetails(collaborators).getInvocations().stream()
+                    .filter(call -> call.getMethod().getName().equals("findByProjectIdAndUserId")).count();
+            long uncachedLookups = seconds * (2 * 18 * 3 + 2 * 3 + 1);
+            assertTrue(authorizations < uncachedLookups * 0.8,
+                    "Pointer fan-out should reuse short recipient grants, got " + authorizations);
+            System.out.printf(Locale.ROOT,
+                    "Owner/Editor STOMP: %.1fs, %d presence sends, %d role lookups (same workload uncached: %d)%n",
+                    (System.nanoTime() - started) / 1e9, cursorLatency.size() * 2, authorizations, uncachedLookups);
+            latency("edit delivery", editLatency);
+            latency("presence pair delivery", cursorLatency);
+            latency("state request", stateLatency);
+            latency("project outbound queue", new ArrayList<>(queueProbe.delays));
+
+            long base = revision;
+            owner.send(endpoint + "/sync", mutation("owner", base));
+            long accepted = ownerUpdates.next().revision();
+            // Both requests carry the original base. The mocked repository cannot simulate a JPA race.
+            editor.send(endpoint + "/sync", mutation("editor", base));
+            assertEquals(base + 1, accepted);
+            assertEquals(accepted, editorUpdates.next().revision());
+            assertEquals("ACK", ownerReplies.next().type());
+            assertEquals("CONFLICT", editorReplies.next().type());
+            editor.disconnect();
+            owner.send(endpoint + "/sync", mutation("owner", accepted));
+            long offlineRevision = ownerReplies.next().revision();
+            assertEquals(accepted + 1, offlineRevision);
+            assertEquals(offlineRevision, ownerUpdates.next().revision());
+            var reopened = connect(client, editorCookie, localOrigin(), null);
+            var reopenedReplies = new EventQueue();
+            var reopenedUpdates = new EventQueue();
+            reopened.subscribe("/user/queue/sync", reopenedReplies);
+            reopened.subscribe(topic, reopenedUpdates);
+            await().atMost(Duration.ofSeconds(5)).until(() -> hasPrivateSubscription(62) &&
+                    broker.getSubscriptionRegistry().findSubscriptions(messageFor(topic)).size() == 2);
+            reopened.send(endpoint + "/sync", new ProjectSyncRequest("reopened", "REQUEST_STATE",
+                    "state-1", null, null, null, null));
+            var state = reopenedReplies.next();
+            assertEquals(offlineRevision, state.revision());
+            assertEquals(project.getProjectData(), state.snapshot());
+            exchange(reopened, "reopened", endpoint, offlineRevision, reopenedReplies, ownerUpdates, reopenedUpdates);
+            reopened.disconnect();
+            owner.disconnect();
+        } finally {
+            outbound.removeInterceptor(queueProbe);
+            client.stop();
+        }
+    }
+
+    private static class OutboundQueueProbe implements ExecutorChannelInterceptor {
+        private final String topic;
+        private final ConcurrentHashMap<Message<?>, Long> submission = new ConcurrentHashMap<>();
+        private final LinkedBlockingQueue<Double> delays = new LinkedBlockingQueue<>();
+
+        OutboundQueueProbe(String topic) {
+            this.topic = topic;
+        }
+
+        @Override
+        public Message<?> preSend(Message<?> message, MessageChannel channel) {
+            String destination = SimpMessageHeaderAccessor.getDestination(message.getHeaders());
+            if (topic.equals(destination) || (topic + "/presence").equals(destination)) {
+                submission.put(message, System.nanoTime());
+            }
+            return message;
+        }
+
+        @Override
+        public Message<?> beforeHandle(Message<?> message, MessageChannel channel, MessageHandler handler) {
+            Long started = submission.remove(message);
+            if (started != null) delays.add((System.nanoTime() - started) / 1e6);
+            return message;
+        }
+    }
+
+    private static ProjectSyncRequest mutation(String actor, long base) {
+        return new ProjectSyncRequest(actor, "NOTES_SYNC", "note", base, "Song", null,
+                "{\"notes\":[\"" + actor + "-" + base + "\"]}",
+                new ProjectSyncRequest.Trace(UUID.randomUUID().toString(), null));
+    }
+
+    private static double exchange(StompSession sender, String actor, String endpoint, long base,
+                                   EventQueue replies, EventQueue ownerUpdates, EventQueue editorUpdates) throws Exception {
+        var request = mutation(actor, base);
+        long start = System.nanoTime();
+        sender.send(endpoint + "/sync", request);
+        var ack = replies.next();
+        assertEquals("ACK", ack.type());
+        assertEquals(request.trace().id(), ack.timing().id());
+        assertEquals(base + 1, ack.revision());
+        assertEquals(request.snapshot(), ownerUpdates.next().snapshot());
+        assertEquals(request.snapshot(), editorUpdates.next().snapshot());
+        return (System.nanoTime() - start) / 1e6;
+    }
+
+    private static void latency(String operation, List<Double> samples) {
+        samples.sort(Double::compareTo);
+        System.out.printf(Locale.ROOT, "Loopback %s ms n=%d p50=%.2f p95=%.2f max=%.2f%n", operation,
+                samples.size(), samples.get((samples.size() - 1) / 2),
+                samples.get((int) Math.ceil(samples.size() * .95) - 1), samples.getLast());
     }
 
     @Test

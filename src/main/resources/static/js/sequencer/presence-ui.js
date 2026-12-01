@@ -7,7 +7,10 @@ function createPresenceUI(editorState, actions) {
     const participants = new Map();
     const departed = new Set();
     const clock = new SyncDiagnostics(window.location?.search?.includes('syncDiagnostics=1'));
-    if (clock.enabled) window.jukeboxSyncDiagnostics = () => console.table(clock.summary());
+    if (clock.enabled) window.jukeboxSyncDiagnostics = () => {
+        console.table(clock.summary());
+        console.table(clock.mutations);
+    };
     let sender;
     let self;
     let currentUsername = window.jukeboxUsername;
@@ -239,6 +242,7 @@ function createPresenceUI(editorState, actions) {
     function presenceFrame(frame, bytes) {
         if (!sender || !frame || typeof frame !== 'object') return;
         if (isDiagnostic()) clock.record('presence receive bytes', bytes);
+        clock.sinceServer('presence server send to browser ms', frame.sent);
         if (nonces.has(frame.nonce)) {
             clock.calibrate(nonces.get(frame.nonce), frame.received, frame.sent);
             nonces.delete(frame.nonce);

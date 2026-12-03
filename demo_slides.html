@@ -1,0 +1,1196 @@
+<!doctype html>
+<!--
+  JukeBox presentation (CMPT 276, Group 18)
+
+  Run it on localhost:   cd presentation && python3 -m http.server 8000
+  then open http://localhost:8000   (opening index.html directly also works)
+
+  Keys   Down / PageDown / Space / Right   next slide
+         Up / PageUp / Left                previous slide
+         Home / End / 1-9                  jump to a slide
+         P        stop or start the moving lines
+         B or .   blank the screen (also stops all drawing)
+         F        full screen
+         S        settings panel (colours, fonts, sizes, lines, movement)
+
+  WHERE TO EDIT
+    - Slide text: the <section> elements in <main> below.
+    - Per-slide look: attributes on a <section>
+        data-lines="bubbles"   bubbles at the edges (title slide); set patternInBubbles
+                               to true to fill them with the toolbar pattern instead of rings
+        data-colored           coloured lines instead of grey (thank-you slide)
+        data-reach="0.3"       how far lines come in from the edges on that slide
+    - Numbers (colours, fonts, sizes, number of lines, bubble size, movement,
+      frame rate): the DEFAULTS block at the top of the <script> near the bottom.
+    - The maths (the shapes themselves): the EQUATIONS block right after
+      DEFAULTS. Every function there is commented with what goes in and what
+      comes out; change the formulas and reload.
+    - Or press S and change the numbers live. Changes are saved in this
+      browser; "Copy settings" gives you text to paste over DEFAULTS.
+
+  How it fits together, per point on the screen:
+      n      = terrain(x, y, t)                       the hills the lines are cut from
+      n      = n * gain + offset                      bubble slides only: keep just the peaks
+      weight = edgeWeight(...) * textWeight(...)       1 = show the terrain, 0 = flat
+      height = finalHeight(n, weight, floor)          lines are drawn where height crosses a level
+  Inside the bubbles, toolbarPattern(x, y, t) is drawn the same way, clipped
+  to the bubble outline. Changing slides blends weight, gain, offset and the
+  colours from one slide to the next, so the lines slide out of the way.
+
+  Compute: the grid has the same number of cells at any screen size, the
+  terrain is sampled once a second (a few rows per frame) and blended in
+  between, the toolbar pattern is only worked out inside the bubbles, and
+  drawing is capped at the fps setting. Nothing runs while the lines are
+  stopped, the tab is hidden, the page is off screen or the screen is blanked.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>JukeBox</title>
+<style>
+  /* These are overwritten from the settings (DEFAULTS in the script). */
+  :root {
+    --bg: #1f252b;
+    --text: #f1f3f5;
+    --subtext: #c5ccd2;
+    --link: #8ab4f8;
+    --title-font: "Calibri Light", Calibri, Carlito, "Segoe UI", Arial, sans-serif;
+    --body-font: Calibri, Carlito, "Segoe UI", Arial, sans-serif;
+    --title-size: 11vmin;
+    --heading-size: 8vmin;
+    --body-size: 4.4vmin;
+  }
+
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    height: 100%;
+    overflow: hidden;
+    background: var(--bg);
+    color: var(--text);
+  }
+  body { font-family: var(--body-font); }
+
+  #lines { position: fixed; inset: 0; width: 100%; height: 100%; display: block; }
+
+  .slide {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    flex-direction: column;
+    opacity: 0;
+    visibility: hidden;
+    transition: opacity .45s ease, visibility 0s linear .45s;
+  }
+  .slide.active {
+    opacity: 1;
+    visibility: visible;
+    transition: opacity .7s ease .28s, visibility 0s;
+  }
+
+  /* Text drifts in a little. Slides above the current one sit higher and slides
+     below sit lower, so Up and Down always move the same way. */
+  .slide > * {
+    transform: translateY(3vh);
+    transition: transform .6s cubic-bezier(.4, 0, .2, 1);
+  }
+  .slide.past > * { transform: translateY(-3vh); }
+  .slide.active > * {
+    transform: none;
+    transition: transform 1s cubic-bezier(.16, 1, .3, 1) calc(.28s + var(--i, 0) * 70ms);
+  }
+
+  h1, h2 {
+    margin: 0;
+    font-family: var(--title-font);
+    font-weight: 300;
+    line-height: 1.05;
+  }
+
+  /* Title slide layout */
+  .title-layout {
+    justify-content: center;
+    align-items: center;
+    text-align: center;
+    padding: 8vmin 10vmin;
+  }
+  .title-layout h1 { font-size: var(--title-size); }
+  .title-layout h2 { font-size: var(--heading-size); }
+  .subtitle {
+    margin: 2.6vmin 0 0;
+    font-size: var(--body-size);
+    line-height: 1.3;
+    color: var(--subtext);
+  }
+
+  /* Title and content layout */
+  .content-layout {
+    justify-content: flex-start;
+    align-items: flex-start;
+    padding: 9vmin 13vmin;
+  }
+  .content-layout h2 { font-size: var(--heading-size); margin-bottom: 4.5vmin; }
+  .content-layout ul {
+    max-width: 125vmin;
+    margin: 0;
+    padding-left: 1.1em;
+    font-size: var(--body-size);
+    line-height: 1.25;
+  }
+  .content-layout li { margin-bottom: 2vmin; }
+  .content-layout p { margin: 0; font-size: var(--body-size); }
+
+  a { color: var(--link); overflow-wrap: anywhere; }
+  a:focus-visible { outline: .3vmin solid var(--link); outline-offset: .6vmin; }
+
+  .blank {
+    position: fixed;
+    inset: 0;
+    z-index: 10;
+    background: #000;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity .35s ease;
+  }
+  .blank.on { opacity: 1; pointer-events: auto; }
+
+  /* Settings panel (S) */
+  .settings {
+    position: fixed;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 20;
+    width: 320px;
+    max-width: 100vw;
+    overflow-y: auto;
+    padding: 12px 16px 16px;
+    background: #f1f3f5;
+    color: #15191d;
+    font: 13px/1.35 system-ui, "Segoe UI", Arial, sans-serif;
+    border-left: 1px solid #87919b;
+  }
+  .settings[hidden] { display: none; }
+  .settings h3 { margin: 4px 0 8px; font-size: 15px; }
+  .settings h4 { margin: 14px 0 6px; font-size: 13px; border-bottom: 1px solid #b4bcc3; padding-bottom: 3px; }
+  .settings label { display: grid; grid-template-columns: 112px 1fr 44px; align-items: center; gap: 6px; margin: 5px 0; }
+  .settings label.wide { grid-template-columns: 112px 1fr; }
+  .settings input[type="range"] { width: 100%; }
+  .settings input[type="text"] { width: 100%; font: inherit; padding: 2px 4px; }
+  .settings input[type="color"] { width: 32px; height: 24px; padding: 0; border: 1px solid #87919b; }
+  .settings .swatches { display: flex; flex-wrap: wrap; gap: 4px; }
+  .settings output { text-align: right; font-variant-numeric: tabular-nums; }
+  .settings .buttons { display: flex; gap: 6px; margin-top: 14px; }
+  .settings button { font: inherit; padding: 4px 10px; }
+  .settings textarea { width: 100%; height: 120px; margin-top: 8px; font: 11px/1.3 ui-monospace, Consolas, monospace; }
+  .settings .note { margin: 8px 0 0; color: #4b5661; }
+
+  @media (prefers-reduced-motion: reduce) {
+    .slide, .slide.active, .slide > *, .slide.active > * { transition-duration: .01s !important; transition-delay: 0s !important; }
+  }
+</style>
+</head>
+<body>
+<canvas id="lines" aria-hidden="true"></canvas>
+
+<main>
+  <!-- Elements marked data-keepout are kept clear of lines.
+       Section attributes (see WHERE TO EDIT at the top):
+       data-lines="bubbles", data-colored, data-reach="0.3" -->
+
+  <section class="slide title-layout" data-lines="bubbles" aria-label="Title">
+    <h1 data-keepout>JukeBox</h1>
+    <!-- Group members' names -->
+    <p class="subtitle" data-keepout>Alexander, Kale, Ibraheem, Robert, Gordon<br>CMPT 276 – Group 18</p>
+  </section>
+
+  <section class="slide content-layout" aria-label="What is JukeBox?">
+    <h2 data-keepout>What is JukeBox?</h2>
+    <ul data-keepout>
+      <li>A digital audio workstation (DAW) that runs in the web browser</li>
+      <li>Create music on a sequencer grid, play it back, and export it as a .wav file</li>
+      <li>Instruments and effects, including a synth, drum machine, delay and reverb</li>
+      <li>Share projects and collaborate with other musicians in real time</li>
+    </ul>
+  </section>
+
+  <section class="slide content-layout" aria-label="Real-time collaboration">
+    <h2 data-keepout>Real-time collaboration</h2>
+    <ul data-keepout>
+      <li>Owners and editors can edit; viewers can only read</li>
+      <li>WebSockets save and broadcast each project revision</li>
+      <li>Revision checks flag conflicts; local edits stay as drafts to review or reapply</li>
+      <li>Reconnects fetch the latest project; sample audio is stored in R2</li>
+    </ul>
+  </section>
+
+  <section class="slide title-layout" aria-label="Link">
+    <h2 data-keepout>Try JukeBox</h2>
+    <p class="subtitle" data-keepout><a href="https://audio-project-fall2026.onrender.com" target="_blank" rel="noopener">https://audio-project-fall2026.onrender.com</a></p>
+  </section>
+
+  <section class="slide title-layout" data-colored aria-label="Thank you">
+    <h1 data-keepout>Thank You</h1>
+    <p class="subtitle" data-keepout>Questions?</p>
+  </section>
+</main>
+
+<div class="blank" id="blank"></div>
+
+<aside class="settings" id="settings" hidden aria-label="Settings">
+  <h3>Settings</h3>
+  <div id="fields"></div>
+  <div class="buttons">
+    <button type="button" id="copySettings">Copy settings</button>
+    <button type="button" id="resetSettings">Reset</button>
+    <button type="button" id="closeSettings">Close</button>
+  </div>
+  <textarea id="settingsText" readonly aria-label="Current settings"></textarea>
+  <p class="note">Saved in this browser only. To keep them everywhere, paste this text over DEFAULTS in index.html.</p>
+</aside>
+
+<script>
+(() => {
+  "use strict";
+
+  // ======================= settings: edit these =======================
+  // Sizes marked "vmin" are a percentage of the screen's short side, so the
+  // slides look the same on a laptop and on a projector.
+  const DEFAULTS = {
+    // page
+    background: "#1f252b",     // same steel grey as the app toolbar
+    textColor: "#f1f3f5",
+    subtextColor: "#c5ccd2",
+    linkColor: "#8ab4f8",
+    titleFont: '"Calibri Light", Calibri, Carlito, "Segoe UI", Arial, sans-serif',
+    bodyFont: 'Calibri, Carlito, "Segoe UI", Arial, sans-serif',
+    titleSize: 11,             // vmin, title-slide titles
+    headingSize: 8,            // vmin, titles on content slides
+    bodySize: 4.4,             // vmin, bullets and subtitles
+
+    // lines
+    lineCount: 4,              // number of contour lines (levels)
+    lowestLevel: 0.30,         // levels are spread evenly from lowest to highest (terrain is 0..1, mostly 0.3..0.7)
+    highestLevel: 0.66,
+    lineColors: ["#d3d9de", "#121619"],  // lowest level to highest, blended in between (light to dark, like the toolbar)
+    lineWidth: 2.3,            // px on a 1080p screen, scaled with the screen
+    reach: 0.4,                // how far lines come in from the edges, fraction of the short side
+    textMargin: 0.15,          // lines fade out over this distance before the text, fraction of the short side
+    noiseSize: 0.5,            // size of the terrain hills, fraction of the short side
+
+    // slides with data-lines="bubbles" (the title slide)
+    bubbleThreshold: 0.50,     // higher = fewer, smaller bubbles; lower = bigger ones that start to join (0.45 to 0.58 works well)
+    bubbleReach: 0.45,         // how far in from the edges bubbles can grow, fraction of the short side; higher = bigger bubbles (above ~0.55 they start to merge)
+    bubbleInset: 0,            // where the bubbles sit: 0 = centred on the screen edge (cut off by it), 0.45 = fully inside
+
+    // inside the bubbles: the app toolbar's contour pattern, as if cut out of the toolbar
+    patternInBubbles: false,   // true = fill the bubbles with the toolbar pattern (outline only, no inner rings)
+    patternColors: ["#bfbfbf", "#808080", "#404040", "#000000"],  // the toolbar's 4 lines (levels 0.2, 0.4, 0.6, 0.8)
+    patternSize: 0.05,         // size of the toolbar blobs, fraction of the short side (the real toolbar is about 0.045)
+    patternLineWidth: 1.4,     // px on a 1080p screen (the toolbar uses 1)
+
+    // slides with data-colored (the thank-you slide): the app's pastel contour colours
+    coloredLines: ["#ffb3ba", "#ffd6a5", "#fffab4", "#baffc9", "#aec6ff", "#cbaaf0"],
+
+    // movement: the lines sway back and forth a little; they never drift away
+    moveAmount: 0.06,          // how much the shapes change; 0 = still, 0.2 = a lot
+    moveSeconds: 45,           // seconds for one slow sway; higher = slower
+    fps: 20,                   // frame cap while the lines move (slow movement looks smooth at 20)
+    transitionMs: 1300,        // how long the lines take to rearrange on a slide change
+    detail: 70,                // grid cells across the short side (higher = smoother, more work)
+  };
+
+  // Settings panel rows: [key, label, type, min, max, step]. A single string is a heading.
+  const FIELDS = [
+    "Page",
+    ["background", "Background", "color"],
+    ["textColor", "Text", "color"],
+    ["subtextColor", "Subtitle text", "color"],
+    ["linkColor", "Link", "color"],
+    ["titleFont", "Title font", "text"],
+    ["bodyFont", "Body font", "text"],
+    ["titleSize", "Title size", "range", 4, 20, 0.5],
+    ["headingSize", "Heading size", "range", 3, 14, 0.5],
+    ["bodySize", "Body size", "range", 2, 8, 0.1],
+    "Lines",
+    ["lineCount", "Number of lines", "range", 1, 8, 1],
+    ["lowestLevel", "Lowest level", "range", 0.15, 0.8, 0.01],
+    ["highestLevel", "Highest level", "range", 0.2, 0.85, 0.01],
+    ["lineColors", "Colours", "colors"],
+    ["lineWidth", "Line width", "range", 0.5, 8, 0.1],
+    ["reach", "Reach from edges", "range", 0.1, 1, 0.01],
+    ["textMargin", "Text margin", "range", 0.02, 0.4, 0.01],
+    ["noiseSize", "Noise size", "range", 0.15, 1.5, 0.01],
+    "Bubbles (title slide)",
+    ["bubbleThreshold", "Bubble threshold", "range", 0.4, 0.7, 0.01],
+    ["bubbleReach", "Bubble reach", "range", 0.15, 1.2, 0.01],
+    ["bubbleInset", "Bubble inset", "range", 0, 0.8, 0.01],
+    "Toolbar pattern (inside bubbles)",
+    ["patternInBubbles", "Show pattern", "checkbox"],
+    ["patternColors", "Colours", "colors"],
+    ["patternSize", "Blob size", "range", 0.015, 0.2, 0.005],
+    ["patternLineWidth", "Line width", "range", 0.5, 5, 0.1],
+    "Coloured lines (thank-you slide)",
+    ["coloredLines", "Colours", "colors"],
+    "Movement",
+    ["moveAmount", "Amount", "range", 0, 0.3, 0.005],
+    ["moveSeconds", "Seconds per sway", "range", 5, 180, 1],
+    ["fps", "Frame cap (fps)", "range", 5, 60, 1],
+    ["transitionMs", "Transition (ms)", "range", 200, 3000, 50],
+    ["detail", "Detail", "range", 30, 140, 1],
+  ];
+
+  // ======================= EQUATIONS: edit these =======================
+  // The background is a height map: one number for every point on the screen.
+  // A line is drawn wherever the height crosses a level: lowestLevel ...
+  // highestLevel for the main lines, 0.2 / 0.4 / 0.6 / 0.8 for the toolbar
+  // pattern. Change the formulas below to make your own shapes, then reload.
+  //
+  // Helpers you can use in them:
+  //   perlin(x, y, z)       smooth random hills, about -1..1 (z moves through time)
+  //   smoothstep(a, b, v)   0 when v <= a, 1 when v >= b, a smooth S-curve in between
+  //   Math.sin, Math.cos, Math.hypot, Math.abs, Math.min, Math.max, Math.floor, Math.PI ...
+  //   S.someSetting         any value from DEFAULTS (or the S panel)
+  //
+  // Keep heights roughly between 0 and 1 so the levels still cross them.
+  // If a slide goes blank, the height is probably never crossing a level.
+
+  // The hills the main lines are cut from.
+  //   x, y: position in noise units (1 unit = noiseSize of the screen's short side)
+  //   t:    movement value from motionAt() (changes slowly)
+  //   returns about 0..1 (mostly 0.3..0.7)
+  // Example to try: rings around the middle of the screen
+  //   return 0.5 + 0.25 * Math.sin(6 * Math.hypot(x - 1.8, y - 1) - 4 * t);
+  function terrain(x, y, t) {
+    return 0.5 + 0.62 * (0.68 * perlin(x, y, t) + 0.32 * perlin(2.03 * x + 17.1, 2.03 * y + 3.7, 1.7 * t + 9.2));
+  }
+
+  // The toolbar pattern drawn inside the bubbles: one layer of noise, exactly
+  // like the toolbar in the app.
+  //   x, y: position in units of patternSize;  t: movement value
+  //   returns about 0..1 (levels are 0.2, 0.4, 0.6, 0.8)
+  function toolbarPattern(x, y, t) {
+    return 0.5 + 0.5 * perlin(x, y, t);
+  }
+
+  // How much of the hills shows near the screen edge (normal slides).
+  //   edge:  distance in px from the nearest screen edge (0 at the edge)
+  //   reach: px (the reach setting)
+  //   returns 0..1: 1 = full hills, 0 = flat (no lines)
+  function edgeWeight(edge, reach) {
+    return 1 - smoothstep(0, reach, edge);
+  }
+
+  // The same for bubble slides.
+  //   inset: px inside the edge where the bubbles are strongest (0 = on the edge)
+  function bubbleWeight(edge, reach, inset) {
+    if (inset <= 0) return 1 - smoothstep(0, reach, edge);
+    return smoothstep(0, inset, edge) * (1 - smoothstep(inset, reach, edge));
+  }
+
+  // Keeps the text clear.
+  //   dist:   px from the nearest text box (0 or less = on the text)
+  //   margin: px (the textMargin setting)
+  //   returns 0..1: must be 0 on the text, or lines will cross it
+  function textWeight(dist, margin) {
+    return dist <= 0 ? 0 : smoothstep(0, margin, dist);
+  }
+
+  // The height that actually gets contoured.
+  //   n:      hills (on bubble slides already stretched so only peaks above
+  //           bubbleThreshold reach the levels)
+  //   weight: edgeWeight (or bubbleWeight) x textWeight, 0..1
+  //   floor:  a height below every level, so weight 0 means no lines
+  function finalHeight(n, weight, floor) {
+    return floor + (n - floor) * weight;
+  }
+
+  // The movement.
+  //   seconds: how long the lines have been moving
+  //   returns { z, dx, dy }: z reshapes the hills (it is the t above), dx / dy
+  //   slide them sideways (in noise units). Small values = a slight sway.
+  function motionAt(seconds) {
+    const A = S.moveAmount, k = 2 * Math.PI / Math.max(1, S.moveSeconds);
+    return {
+      z: 0.37 + A * Math.sin(k * seconds),
+      dx: 0.5 * A * Math.sin(k * 0.618 * seconds + 1.3),
+      dy: 0.4 * A * Math.cos(k * 0.786 * seconds + 0.4),
+    };
+  }
+
+  function smoothstep(a, b, v) {
+    const t = Math.min(1, Math.max(0, (v - a) / (b - a)));
+    return t * t * (3 - 2 * t);
+  }
+
+  // ======================= engine (no need to edit below) =======================
+  const STORAGE_KEY = "jukebox-deck-settings";
+  const KEY_SECONDS = 1;   // terrain is sampled this often and blended in between
+  const FLOOR = 0.12;      // height under the text (below every level)
+  const PAD = 0.03;        // fixed clear margin around each text box, fraction of the short side
+  const BUBBLE_RANGE = 0.16; // terrain above the threshold that spans all levels on a bubble slide
+  const SEED = 276;
+
+  const copy = v => JSON.parse(JSON.stringify(v));
+  let S = copy(DEFAULTS);
+  try {
+    const saved = JSON.parse(localStorage.getItem(STORAGE_KEY) || "{}");
+    for (const [k, v] of Object.entries(saved)) {
+      if (!(k in DEFAULTS)) continue;
+      const ok = Array.isArray(DEFAULTS[k])
+        ? Array.isArray(v) && v.length && v.every(x => typeof x === "string")
+        : typeof v === typeof DEFAULTS[k];
+      if (ok) S[k] = v;
+    }
+  } catch (_) {}
+
+  // ----- DOM -----
+  const root = document.documentElement;
+  const canvas = document.getElementById("lines");
+  const ctx = canvas.getContext("2d");
+  const slides = [...document.querySelectorAll(".slide")];
+  const blankEl = document.getElementById("blank");
+  const panel = document.getElementById("settings");
+
+  slides.forEach(s => [...s.children].forEach((el, i) => el.style.setProperty("--i", i)));
+
+  // ----- Perlin noise (seeded, so it looks the same every time) -----
+  function mulberry32(a) {
+    return () => {
+      a |= 0; a = a + 0x6D2B79F5 | 0;
+      let t = Math.imul(a ^ a >>> 15, 1 | a);
+      t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+      return ((t ^ t >>> 14) >>> 0) / 4294967296;
+    };
+  }
+  const PERM = new Uint8Array(512);
+  {
+    const rand = mulberry32(SEED);
+    const p = [...Array(256).keys()];
+    for (let i = 255; i > 0; i--) {
+      const j = Math.floor(rand() * (i + 1));
+      [p[i], p[j]] = [p[j], p[i]];
+    }
+    for (let i = 0; i < 512; i++) PERM[i] = p[i & 255];
+  }
+  const fade = t => t * t * t * (t * (t * 6 - 15) + 10);
+  const mix = (a, b, t) => a + t * (b - a);
+  function grad(h, x, y, z) {
+    h &= 15;
+    const u = h < 8 ? x : y, v = h < 4 ? y : (h === 12 || h === 14 ? x : z);
+    return ((h & 1) ? -u : u) + ((h & 2) ? -v : v);
+  }
+  function perlin(x, y, z) {
+    const P = PERM;
+    const xi = Math.floor(x), yi = Math.floor(y), zi = Math.floor(z);
+    const X = xi & 255, Y = yi & 255, Z = zi & 255;
+    x -= xi; y -= yi; z -= zi;
+    const u = fade(x), v = fade(y), w = fade(z);
+    const A = P[X] + Y, AA = P[A] + Z, AB = P[A + 1] + Z;
+    const B = P[X + 1] + Y, BA = P[B] + Z, BB = P[B + 1] + Z;
+    return mix(
+      mix(mix(grad(P[AA], x, y, z), grad(P[BA], x - 1, y, z), u),
+          mix(grad(P[AB], x, y - 1, z), grad(P[BB], x - 1, y - 1, z), u), v),
+      mix(mix(grad(P[AA + 1], x, y, z - 1), grad(P[BA + 1], x - 1, y, z - 1), u),
+          mix(grad(P[AB + 1], x, y - 1, z - 1), grad(P[BB + 1], x - 1, y - 1, z - 1), u), v),
+      w);
+  }
+
+  // ----- state -----
+  // The main grid has one extra cell outside the screen on every side, held at
+  // zero weight, so every line closes off screen (bubbles cut by the screen
+  // edge are still closed shapes, which the toolbar pattern is clipped to).
+  let W = 0, H = 0, dpr = 1, vmin = 1, cell = 16, origin = -16;
+  let cols = 0, rows = 0, N = 0;
+  let K0, K1, K2, k0 = 0, buildRow = 0;        // terrain keyframes at k0, k0+1s, k0+2s (K2 built a few rows per frame)
+  let clock = 0;                               // seconds of movement so far; only advances while moving
+  let F;                                       // contoured height per grid point
+  let slideInfo = [];                          // per slide: { w, gain, offset, colors, pattern }
+  let wCur, wFrom, wTo;                        // weight per grid point
+  let gainCur = 1, gainFrom = 1, gainTo = 1, offCur = 0, offFrom = 0, offTo = 0;
+  let patCur = 0, patFrom = 0, patTo = 0;      // how much toolbar pattern shows (1 on bubble slides)
+  let colCur = [], colFrom = [], colTo = [];   // [r,g,b] per level
+  let levels = [], levelColors = [], lineW = 2;
+  let P = null, pCols = 0, pRows = 0, pCell = 8, patternLevels = [];  // toolbar pattern grid
+
+  let current = 0;
+  let running = !matchMedia("(prefers-reduced-motion: reduce)").matches;
+  let morphing = false, morphStart = 0;
+  let dirty = true;
+  let blanked = false, inView = true;
+  let raf = 0, timer = 0, lastTs = 0;
+  const stats = { frames: 0, frameMs: 0 };
+  const moving = () => running && S.moveAmount > 0;
+
+  // ----- apply settings -----
+  function applyStyle() {
+    const css = {
+      "--bg": S.background, "--text": S.textColor, "--subtext": S.subtextColor, "--link": S.linkColor,
+      "--title-font": S.titleFont, "--body-font": S.bodyFont,
+      "--title-size": S.titleSize + "vmin", "--heading-size": S.headingSize + "vmin", "--body-size": S.bodySize + "vmin",
+    };
+    for (const [k, v] of Object.entries(css)) root.style.setProperty(k, v);
+
+    const n = Math.max(1, Math.round(S.lineCount));
+    const lo = Math.min(S.lowestLevel, S.highestLevel), hi = Math.max(S.lowestLevel, S.highestLevel);
+    levels = [];
+    for (let k = 0; k < n; k++) levels.push(n > 1 ? lo + (hi - lo) * k / (n - 1) : lo);
+
+    const m = S.patternColors.length;
+    patternLevels = S.patternColors.map((_, k) => m > 1 ? 0.2 + 0.6 * k / (m - 1) : 0.5);
+  }
+  function hexRgb(hex) {
+    const h = String(hex).trim().replace("#", "");
+    const v = parseInt(h.length === 3 ? h.replace(/./g, c => c + c) : h, 16) || 0;
+    return [v >> 16 & 255, v >> 8 & 255, v & 255];
+  }
+  // One [r,g,b] per level, blended along a list of colour stops.
+  function levelPalette(stops) {
+    const rgb = stops.map(hexRgb), n = levels.length;
+    return levels.map((_, k) => {
+      const t = n > 1 ? k / (n - 1) : 0;
+      const s = t * (rgb.length - 1), a = Math.min(Math.floor(s), Math.max(rgb.length - 2, 0));
+      const b = Math.min(a + 1, rgb.length - 1), f = s - a;
+      return rgb[a].map((v, i) => v + (rgb[b][i] - v) * f);
+    });
+  }
+  function updateColorStrings() {
+    levelColors = colCur.map(c => `rgb(${Math.round(c[0])},${Math.round(c[1])},${Math.round(c[2])})`);
+  }
+
+  // ----- layout -----
+  function layout() {
+    W = window.innerWidth;
+    H = window.innerHeight;
+    dpr = Math.min(window.devicePixelRatio || 1, 2);
+    vmin = Math.max(1, Math.min(W, H));
+    canvas.width = Math.round(W * dpr);
+    canvas.height = Math.round(H * dpr);
+
+    cell = Math.max(6, vmin / S.detail);
+    origin = -cell;
+    cols = Math.ceil(W / cell) + 3;
+    rows = Math.ceil(H / cell) + 3;
+    N = cols * rows;
+
+    K0 = new Float32Array(N); K1 = new Float32Array(N); K2 = new Float32Array(N);
+    F = new Float32Array(N);
+    wCur = new Float32Array(N); wFrom = new Float32Array(N);
+
+    k0 = clock;
+    buildKey(K0, k0, 0, rows);
+    buildKey(K1, k0 + KEY_SECONDS, 0, rows);
+    buildRow = 0;
+
+    pCell = Math.max(4, S.patternSize * vmin / 6);
+    pCols = Math.ceil(W / pCell) + 1;
+    pRows = Math.ceil(H / pCell) + 1;
+    P = new Float32Array(pCols * pRows);
+
+    lineW = Math.max(1, S.lineWidth * vmin / 1080);
+    slideInfo = slides.map(describe);
+    morphing = false;
+    snapTo(slideInfo[Math.max(0, current)]);
+  }
+
+  function snapTo(info) {
+    wCur.set(info.w);
+    gainCur = info.gain; offCur = info.offset; patCur = info.pattern;
+    colCur = copy(info.colors);
+    updateColorStrings();
+    dirty = true;
+  }
+
+  // Everything one slide needs: where lines may go, how the terrain maps to
+  // levels, the colours, and whether the toolbar pattern shows.
+  function describe(slide) {
+    const bubbles = slide.dataset.lines === "bubbles";
+    let gain = 1, offset = 0;
+    if (bubbles) {
+      // Only terrain above the threshold reaches the lowest level: separate bubbles.
+      const lo = levels[0], hi = levels[levels.length - 1];
+      gain = Math.max(hi - lo, 0.12) / BUBBLE_RANGE;
+      offset = lo - S.bubbleThreshold * gain;
+    }
+    const colors = levelPalette(slide.hasAttribute("data-colored") ? S.coloredLines : S.lineColors);
+    return { w: weights(slide, bubbles), gain, offset, colors, pattern: bubbles && S.patternInBubbles ? 1 : 0 };
+  }
+
+  // Text boxes from layout offsets (these ignore the CSS transforms used in transitions).
+  function keepouts(slide) {
+    const out = [];
+    const pad = PAD * vmin;
+    for (const el of slide.querySelectorAll("[data-keepout]")) {
+      let x = 0, y = 0, n = el;
+      while (n && n !== slide) { x += n.offsetLeft; y += n.offsetTop; n = n.offsetParent; }
+      if (n !== slide || !el.offsetWidth) continue;
+      const w = el.offsetWidth, h = el.offsetHeight;
+      out.push({ cx: x + w / 2, cy: y + h / 2, hx: w / 2 + pad, hy: h / 2 + pad, r: pad });
+    }
+    return out;
+  }
+
+  // Weight per grid point, from edgeWeight / bubbleWeight and textWeight (EQUATIONS).
+  function weights(slide, bubbles) {
+    const rects = keepouts(slide);
+    const reach = (parseFloat(slide.dataset.reach) || (bubbles ? S.bubbleReach : S.reach)) * vmin;
+    const inset = Math.min(S.bubbleInset, 0.95) * reach;
+    const margin = Math.max(1, S.textMargin * vmin);
+    const hw = W / 2, hh = H / 2;
+    const r = Math.min(reach, hw, hh);
+    const out = new Float32Array(N);
+    for (let j = 1; j < rows - 1; j++) {          // the outer ring stays 0
+      const y = j * cell + origin;
+      for (let i = 1; i < cols - 1; i++) {
+        const x = i * cell + origin;
+        // distance inside a rounded screen rectangle (corners rounded by `reach`)
+        const qx = Math.abs(x - hw) - (hw - r), qy = Math.abs(y - hh) - (hh - r);
+        const edge = -(Math.hypot(Math.max(qx, 0), Math.max(qy, 0)) + Math.min(Math.max(qx, qy), 0) - r);
+        let w = bubbles ? bubbleWeight(edge, reach, inset) : edgeWeight(edge, reach);
+        if (w > 0) {
+          let d = Infinity;
+          for (const b of rects) {
+            const bx = Math.abs(x - b.cx) - (b.hx - b.r), by = Math.abs(y - b.cy) - (b.hy - b.r);
+            const dd = Math.hypot(Math.max(bx, 0), Math.max(by, 0)) + Math.min(Math.max(bx, by), 0) - b.r;
+            if (dd < d) d = dd;
+          }
+          w *= textWeight(d, margin);
+        }
+        out[j * cols + i] = w;
+      }
+    }
+    return out;
+  }
+
+  // ----- terrain keyframes -----
+  function buildKey(arr, seconds, r0, r1) {
+    const s = 1 / (S.noiseSize * vmin);
+    const m = motionAt(seconds);
+    for (let j = r0; j < r1; j++) {
+      const y = (j * cell + origin) * s + m.dy;
+      let p = j * cols;
+      for (let i = 0; i < cols; i++, p++) arr[p] = terrain((i * cell + origin) * s + m.dx, y, m.z);
+    }
+  }
+
+  // Keeps k0 <= clock < k0 + 1s, building the next keyframe a few rows per frame.
+  function advanceKeys() {
+    while (clock - k0 >= KEY_SECONDS) {
+      if (buildRow < rows) buildKey(K2, k0 + 2 * KEY_SECONDS, buildRow, rows);
+      const old = K0; K0 = K1; K1 = K2; K2 = old;
+      k0 += KEY_SECONDS;
+      buildRow = 0;
+    }
+    const u = (clock - k0) / KEY_SECONDS;
+    const target = Math.min(rows, Math.ceil(rows * (u * 1.25 + 0.05)));
+    if (buildRow < target) { buildKey(K2, k0 + 2 * KEY_SECONDS, buildRow, target); buildRow = target; }
+  }
+
+  // ----- toolbar pattern -----
+  // Worked out only where the bubbles are (a little beyond their outline);
+  // everywhere else it is 0, below every level. The clip hides that boundary.
+  function buildPattern() {
+    const s = 1 / (S.patternSize * vmin), m = motionAt(clock);
+    const lim = levels[0] - 0.08;
+    for (let j = 0; j < pRows; j++) {
+      const y = j * pCell;
+      const gy = (y - origin) / cell, j0 = Math.min(rows - 2, gy | 0), fy = gy - j0;
+      let q = j * pCols;
+      for (let i = 0; i < pCols; i++, q++) {
+        const x = i * pCell;
+        const gx = (x - origin) / cell, i0 = Math.min(cols - 2, gx | 0), fx = gx - i0;
+        const p = j0 * cols + i0;
+        const top = F[p] + (F[p + 1] - F[p]) * fx;
+        const bot = F[p + cols] + (F[p + cols + 1] - F[p + cols]) * fx;
+        P[q] = top + (bot - top) * fy < lim ? 0 : toolbarPattern(x * s + m.dx + 40, y * s + m.dy + 40, m.z + 40);
+      }
+    }
+  }
+
+  // ----- drawing -----
+  const easeInOut = t => t < .5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+  const easeOut = t => 1 - Math.pow(1 - t, 3);
+
+  function render(ts) {
+    const t0 = performance.now();
+    if (moving()) advanceKeys();
+    const u = Math.min(1, Math.max(0, (clock - k0) / KEY_SECONDS));
+
+    if (morphing) {
+      const ms = moving() ? S.transitionMs : Math.min(S.transitionMs, 450);
+      const p = Math.max(0, (ts - morphStart) / ms);
+      if (p >= 1) {
+        wCur.set(wTo);
+        gainCur = gainTo; offCur = offTo; patCur = patTo;
+        colCur = copy(colTo);
+        morphing = false;
+      } else {
+        // Clear the space for the new text quickly; let lines come back slowly.
+        const slow = easeInOut(p), fast = easeOut(Math.min(1, p * 1.7));
+        for (let i = 0; i < N; i++) {
+          const a = wFrom[i], b = wTo[i];
+          wCur[i] = a + (b - a) * (b < a ? fast : slow);
+        }
+        gainCur = gainFrom + (gainTo - gainFrom) * slow;
+        offCur = offFrom + (offTo - offFrom) * slow;
+        patCur = patFrom + (patTo - patFrom) * slow;
+        colCur = colFrom.map((c, k) => c.map((v, i) => v + (colTo[k][i] - v) * slow));
+      }
+      updateColorStrings();
+    }
+
+    const g = gainCur, o = offCur;
+    for (let i = 0; i < N; i++) {
+      const n = (K0[i] + (K1[i] - K0[i]) * u) * g + o;
+      F[i] = finalHeight(n, wCur[i], FLOOR);
+    }
+
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, W, H);
+
+    // Toolbar pattern, clipped to the bubbles (the area above the lowest level).
+    if (patCur > 0.01) {
+      buildPattern();
+      ctx.save();
+      prepare(ctx, F, cols, rows, cell, origin, origin);
+      ctx.beginPath();
+      traceLevel(levels[0], rows);
+      ctx.clip("evenodd");
+      ctx.globalAlpha = patCur;
+      drawField(ctx, P, pCols, pRows, pCell, 0, 0, patternLevels, S.patternColors,
+                Math.max(1, S.patternLineWidth * vmin / 1080));
+      ctx.restore();
+    }
+
+    // Main lines. With the pattern showing, only the outline (lowest level) is drawn.
+    drawField(ctx, F, cols, rows, cell, origin, origin, levels, levelColors, lineW, 1 - patCur);
+
+    stats.frames++;
+    const ms = performance.now() - t0;
+    stats.frameMs = stats.frameMs ? stats.frameMs * 0.9 + ms * 0.1 : ms;
+  }
+
+  // ----- contour tracing -----
+  // Marching squares for each level, stitched into chains and drawn as smooth
+  // curves. One grid at a time: prepare() points the tracer at a grid.
+  let tF, tCols, tCell, tOx, tOy, tHE, tctx, L = 0, nt = 0;
+  let ex, ey, nb, deg, seen, touched, px, py, cmin, cmax;   // scratch, grown as needed
+
+  function prepare(c, field, nCols, nRows, cellSize, ox, oy) {
+    tF = field; tCols = nCols; tCell = cellSize; tOx = ox; tOy = oy; tctx = c;
+    tHE = (nCols - 1) * nRows;
+    const E = tHE + nCols * (nRows - 1), cells = (nCols - 1) * (nRows - 1);
+    if (!ex || ex.length < E) {
+      ex = new Float32Array(E); ey = new Float32Array(E);
+      nb = new Int32Array(2 * E); deg = new Uint8Array(E); seen = new Uint8Array(E);
+      touched = new Int32Array(E);
+      px = new Float32Array(E + 1); py = new Float32Array(E + 1);
+    }
+    if (!cmin || cmin.length < cells) { cmin = new Float32Array(cells); cmax = new Float32Array(cells); }
+    const C1 = nCols - 1;
+    for (let j = 0; j < nRows - 1; j++) {
+      for (let i = 0; i < C1; i++) {
+        const p = j * nCols + i;
+        const a = field[p], b = field[p + 1], cc = field[p + nCols + 1], d = field[p + nCols];
+        const k = j * C1 + i;
+        cmin[k] = Math.min(a, b, cc, d);
+        cmax[k] = Math.max(a, b, cc, d);
+      }
+    }
+  }
+
+  // Strokes every level. innerAlpha fades all but the lowest level (used while
+  // the toolbar pattern shows inside the bubbles).
+  function drawField(c, field, nCols, nRows, cellSize, ox, oy, lvls, colors, width, innerAlpha = 1) {
+    if (nCols < 2 || nRows < 2) return;
+    prepare(c, field, nCols, nRows, cellSize, ox, oy);
+    c.lineCap = "round";
+    c.lineJoin = "round";
+    c.lineWidth = width;
+    for (let lv = 0; lv < lvls.length; lv++) {
+      const a = lv === 0 ? 1 : innerAlpha;
+      if (a < 0.01) continue;
+      c.globalAlpha = a;
+      c.beginPath();
+      traceLevel(lvls[lv], nRows);
+      c.strokeStyle = colors[lv];
+      c.stroke();
+    }
+    c.globalAlpha = 1;
+  }
+
+  function crossing(e) {
+    const F = tF, cols = tCols, cell = tCell, HE = tHE;
+    if (e < HE) {
+      const C1 = cols - 1, j = (e / C1) | 0, i = e - j * C1, p = j * cols + i;
+      const t = (L - F[p]) / (F[p + 1] - F[p]);
+      ex[e] = (i + t) * cell + tOx; ey[e] = j * cell + tOy;
+    } else {
+      const q = e - HE, j = (q / cols) | 0, i = q - j * cols, p = j * cols + i;
+      const t = (L - F[p]) / (F[p + cols] - F[p]);
+      ex[e] = i * cell + tOx; ey[e] = (j + t) * cell + tOy;
+    }
+  }
+  function link(a, b) {
+    if (deg[a] === 0) { touched[nt++] = a; crossing(a); }
+    nb[2 * a + deg[a]] = b;
+    deg[a]++;
+  }
+  function seg(a, b) { link(a, b); link(b, a); }
+
+  // Adds one level's lines to the current path of the prepared grid.
+  function traceLevel(level, rows) {
+    L = level; nt = 0;
+    const F = tF, cols = tCols, HE = tHE;
+    const C1 = cols - 1;
+    for (let j = 0; j < rows - 1; j++) {
+      for (let i = 0; i < C1; i++) {
+        const c = j * C1 + i;
+        if (L <= cmin[c] || L > cmax[c]) continue;
+        const p = j * cols + i;
+        const tl = F[p], tr = F[p + 1], br = F[p + cols + 1], bl = F[p + cols];
+        const s = (tl >= L ? 8 : 0) | (tr >= L ? 4 : 0) | (br >= L ? 2 : 0) | (bl >= L ? 1 : 0);
+        const eT = c, eB = c + C1, eL = HE + p, eR = eL + 1;
+        switch (s) {
+          case 1: case 14: seg(eL, eB); break;
+          case 2: case 13: seg(eR, eB); break;
+          case 3: case 12: seg(eL, eR); break;
+          case 4: case 11: seg(eT, eR); break;
+          case 6: case 9: seg(eT, eB); break;
+          case 7: case 8: seg(eT, eL); break;
+          case 5:
+            if ((tl + tr + br + bl) * 0.25 >= L) { seg(eT, eL); seg(eR, eB); } else { seg(eT, eR); seg(eL, eB); }
+            break;
+          case 10:
+            if ((tl + tr + br + bl) * 0.25 >= L) { seg(eT, eR); seg(eL, eB); } else { seg(eT, eL); seg(eR, eB); }
+            break;
+        }
+      }
+    }
+    for (let k = 0; k < nt; k++) { const e = touched[k]; if (deg[e] === 1 && !seen[e]) walk(e, false); }
+    for (let k = 0; k < nt; k++) { const e = touched[k]; if (!seen[e]) walk(e, true); }
+    for (let k = 0; k < nt; k++) { const e = touched[k]; deg[e] = 0; seen[e] = 0; }
+  }
+
+  function walk(start, closed) {
+    const c = tctx;
+    let n = 0, prev = -1, cur = start;
+    while (cur !== -1 && !seen[cur]) {
+      seen[cur] = 1;
+      px[n] = ex[cur]; py[n] = ey[cur]; n++;
+      const a = nb[2 * cur], b = deg[cur] === 2 ? nb[2 * cur + 1] : -1;
+      const next = a !== prev ? a : b;
+      prev = cur; cur = next;
+    }
+    if (!closed) {
+      if (n < 2) return;
+      c.moveTo(px[0], py[0]);
+      for (let k = 1; k < n - 1; k++) {
+        c.quadraticCurveTo(px[k], py[k], (px[k] + px[k + 1]) * 0.5, (py[k] + py[k + 1]) * 0.5);
+      }
+      c.lineTo(px[n - 1], py[n - 1]);
+    } else {
+      if (n < 5) return;   // skip one-cell specks that would flicker
+      c.moveTo((px[n - 1] + px[0]) * 0.5, (py[n - 1] + py[0]) * 0.5);
+      for (let k = 0; k < n; k++) {
+        const k2 = k + 1 === n ? 0 : k + 1;
+        c.quadraticCurveTo(px[k], py[k], (px[k] + px[k2]) * 0.5, (py[k] + py[k2]) * 0.5);
+      }
+      c.closePath();
+    }
+  }
+
+  // ----- loop -----
+  // The loop only exists while there is something to draw. Stopped, hidden,
+  // off screen or blanked: no animation frame, no timer, no work.
+  const active = () => !document.hidden && inView && !blanked;
+
+  function schedule(delay) {
+    if (raf || timer) return;
+    if (delay > 1) timer = setTimeout(() => { timer = 0; raf = requestAnimationFrame(frame); }, delay);
+    else raf = requestAnimationFrame(frame);
+  }
+  function halt() {
+    if (raf) cancelAnimationFrame(raf);
+    if (timer) clearTimeout(timer);
+    raf = timer = 0;
+    lastTs = 0;
+  }
+  function wake() {
+    if (active() && (moving() || morphing || dirty)) schedule(0);
+  }
+
+  function frame(ts) {
+    raf = 0;
+    if (!active()) { halt(); return; }
+    const dt = lastTs ? Math.min((ts - lastTs) / 1000, 0.1) : 0;
+    lastTs = ts;
+    if (moving()) clock += dt;
+
+    const start = performance.now();
+    render(ts);
+    dirty = false;
+
+    if (morphing) schedule(0);
+    else if (moving()) schedule(1000 / S.fps - (performance.now() - start) - 2);
+    else lastTs = 0;
+  }
+
+  // ----- navigation -----
+  function goTo(n, instant = false) {
+    n = Math.max(0, Math.min(slides.length - 1, n));
+    if (n === current && !instant) return;
+    current = n;
+    slides.forEach((s, i) => {
+      s.classList.toggle("active", i === n);
+      s.classList.toggle("past", i < n);
+      s.setAttribute("aria-hidden", i === n ? "false" : "true");
+    });
+    try { history.replaceState(null, "", `#${n + 1}`); } catch (_) {}
+
+    const info = slideInfo[n];
+    if (instant) {
+      morphing = false;
+      snapTo(info);
+    } else {
+      wFrom.set(wCur); wTo = info.w;
+      gainFrom = gainCur; gainTo = info.gain;
+      offFrom = offCur; offTo = info.offset;
+      patFrom = patCur; patTo = info.pattern;
+      colFrom = copy(colCur); colTo = info.colors;
+      morphStart = performance.now();
+      morphing = true;
+    }
+    wake();
+  }
+  const next = () => goTo(current + 1);
+  const prev = () => goTo(current - 1);
+
+  // ----- controls -----
+  function setMotion(on) {
+    running = on;
+    if (on) wake();
+    // When stopped, the current frame (or slide change) finishes and the loop ends by itself.
+  }
+  function setBlank(on) {
+    blanked = on;
+    blankEl.classList.toggle("on", on);
+    if (on) halt(); else { dirty = true; wake(); }
+  }
+  function toggleFullscreen() {
+    if (document.fullscreenElement) document.exitFullscreen?.();
+    else root.requestFullscreen?.().catch(() => {});
+  }
+
+  window.addEventListener("keydown", e => {
+    if (e.altKey || e.ctrlKey || e.metaKey) return;
+    const t = e.target instanceof HTMLElement ? e.target : null;
+    if (t && t.closest(".settings")) {         // typing in the panel never moves slides
+      if (e.key === "Escape") { togglePanel(false); e.preventDefault(); }
+      return;
+    }
+    if (t && t.closest("a") && e.key === "Enter") return;
+    if (blanked && !["b", "B", ".", "Escape"].includes(e.key)) { setBlank(false); e.preventDefault(); return; }
+    switch (e.key) {
+      case "ArrowDown": case "PageDown": case "ArrowRight": case " ": next(); break;
+      case "ArrowUp": case "PageUp": case "ArrowLeft": case "Backspace": prev(); break;
+      case "Home": goTo(0); break;
+      case "End": goTo(slides.length - 1); break;
+      case "p": case "P": setMotion(!running); break;
+      case "b": case "B": case ".": setBlank(!blanked); break;
+      case "Escape": if (blanked) setBlank(false); else if (!panel.hidden) togglePanel(false); else return; break;
+      case "f": case "F": toggleFullscreen(); break;
+      case "s": case "S": togglePanel(); break;
+      default:
+        if (/^[1-9]$/.test(e.key)) { goTo(+e.key - 1); break; }
+        return;
+    }
+    e.preventDefault();
+  });
+
+  // Mouse wheel / trackpad: one slide per gesture (the settings panel scrolls normally).
+  let wheelSum = 0, lastWheel = 0, wheelArmed = true;
+  window.addEventListener("wheel", e => {
+    if (e.target instanceof Element && e.target.closest(".settings")) return;
+    e.preventDefault();
+    const now = performance.now();
+    if (now - lastWheel > 250) { wheelArmed = true; wheelSum = 0; }
+    lastWheel = now;
+    if (!wheelArmed) return;
+    wheelSum += e.deltaY;
+    if (Math.abs(wheelSum) > 40) { wheelSum > 0 ? next() : prev(); wheelArmed = false; }
+  }, { passive: false });
+
+  let touchY = null;
+  window.addEventListener("touchstart", e => {
+    touchY = e.target instanceof Element && e.target.closest(".settings") ? null : e.touches[0].clientY;
+  }, { passive: true });
+  window.addEventListener("touchend", e => {
+    if (touchY === null) return;
+    const dy = touchY - e.changedTouches[0].clientY;
+    touchY = null;
+    if (Math.abs(dy) > 50) dy > 0 ? next() : prev();
+  });
+
+  // Stop completely when the tab is hidden or the page is scrolled out of view.
+  document.addEventListener("visibilitychange", () => { if (document.hidden) halt(); else { dirty = true; wake(); } });
+  window.addEventListener("pagehide", halt);
+  window.addEventListener("pageshow", () => { dirty = true; wake(); });
+  if ("IntersectionObserver" in window) {
+    new IntersectionObserver(entries => {
+      inView = entries[entries.length - 1].isIntersecting;
+      if (inView) { dirty = true; wake(); } else halt();
+    }).observe(canvas);
+  }
+
+  let resizeTimer = 0;
+  window.addEventListener("resize", () => {
+    clearTimeout(resizeTimer);
+    resizeTimer = setTimeout(() => { layout(); wake(); }, 120);
+  });
+
+  window.addEventListener("hashchange", () => {
+    const n = parseInt(location.hash.slice(1), 10) - 1;
+    if (n >= 0 && n !== current) goTo(n);
+  });
+
+  // ----- settings panel -----
+  const fieldsEl = document.getElementById("fields");
+  const settingsText = document.getElementById("settingsText");
+  const inputs = {};
+
+  for (const f of FIELDS) {
+    if (typeof f === "string") {
+      const h = document.createElement("h4");
+      h.textContent = f;
+      fieldsEl.appendChild(h);
+      continue;
+    }
+    const [key, label, type, min, max, step] = f;
+    const row = document.createElement("label");
+    const name = document.createElement("span");
+    name.textContent = label;
+    row.appendChild(name);
+
+    if (type === "colors") {
+      // one colour picker per stop; add or remove stops in DEFAULTS
+      row.className = "wide";
+      const box = document.createElement("span");
+      box.className = "swatches";
+      box._pickers = S[key].map((_, idx) => {
+        const c = document.createElement("input");
+        c.type = "color";
+        c.setAttribute("aria-label", `${label} ${idx + 1}`);
+        c.addEventListener("input", () => {
+          S[key] = S[key].slice();
+          S[key][idx] = c.value;
+          settingsChanged();
+        });
+        box.appendChild(c);
+        return c;
+      });
+      row.appendChild(box);
+      inputs[key] = box;
+    } else {
+      const input = document.createElement("input");
+      input.type = type;
+      if (type === "range") Object.assign(input, { min, max, step });
+      row.appendChild(input);
+      if (type === "range") {
+        const out = document.createElement("output");
+        row.appendChild(out);
+        input._out = out;
+      } else if (type === "text") {
+        row.className = "wide";
+      }
+      input.addEventListener("input", () => {
+        S[key] = type === "range" ? parseFloat(input.value) : type === "checkbox" ? input.checked : input.value;
+        if (input._out) input._out.textContent = input.value;
+        settingsChanged();
+      });
+      inputs[key] = input;
+    }
+    fieldsEl.appendChild(row);
+  }
+
+  const settingsAsCode = () => "const DEFAULTS = " + JSON.stringify(S, null, 2) + ";";
+
+  function fillPanel() {
+    for (const [key, input] of Object.entries(inputs)) {
+      if (input._pickers) {
+        input._pickers.forEach((c, idx) => { c.value = S[key][idx] ?? "#000000"; });
+      } else if (input.type === "checkbox") {
+        input.checked = !!S[key];
+      } else {
+        input.value = S[key];
+        if (input._out) input._out.textContent = S[key];
+      }
+    }
+    settingsText.value = settingsAsCode();
+  }
+
+  let applyTimer = 0;
+  function settingsChanged() {
+    settingsText.value = settingsAsCode();
+    // Only the values that differ from DEFAULTS are saved, so later edits to
+    // DEFAULTS in this file still show up for everything you haven't changed.
+    const changed = Object.fromEntries(Object.entries(S).filter(([k, v]) => JSON.stringify(v) !== JSON.stringify(DEFAULTS[k])));
+    try {
+      if (Object.keys(changed).length) localStorage.setItem(STORAGE_KEY, JSON.stringify(changed));
+      else localStorage.removeItem(STORAGE_KEY);
+    } catch (_) {}
+    clearTimeout(applyTimer);
+    applyTimer = setTimeout(() => {
+      applyStyle();
+      layout();          // re-measures the text (fonts and sizes) and rebuilds the field
+      wake();
+    }, 50);
+  }
+
+  function togglePanel(open = panel.hidden) {
+    panel.hidden = !open;
+    if (open) { fillPanel(); panel.querySelector("input")?.focus(); }
+  }
+
+  document.getElementById("closeSettings").addEventListener("click", () => togglePanel(false));
+  document.getElementById("resetSettings").addEventListener("click", () => {
+    S = copy(DEFAULTS);
+    fillPanel();
+    settingsChanged();
+  });
+  document.getElementById("copySettings").addEventListener("click", async e => {
+    const button = e.currentTarget;
+    settingsText.select();
+    try { await navigator.clipboard.writeText(settingsText.value); }
+    catch (_) { document.execCommand?.("copy"); }
+    button.textContent = "Copied";
+    setTimeout(() => { button.textContent = "Copy settings"; }, 1200);
+  });
+
+  // For the browser console: jukeboxDeck.stop(), .start(), .stats()
+  window.jukeboxDeck = {
+    next, prev, goTo,
+    stop: () => setMotion(false),
+    start: () => setMotion(true),
+    blank: setBlank,
+    settings: () => copy(S),
+    stats: () => ({
+      running, morphing, active: active(), loopScheduled: !!(raf || timer),
+      grid: `${cols}x${rows}`, frames: stats.frames, frameMs: +stats.frameMs.toFixed(3),
+    }),
+  };
+
+  // ----- start -----
+  applyStyle();
+  layout();
+  const fromHash = parseInt(location.hash.slice(1), 10) - 1;
+  current = -1;
+  goTo(fromHash >= 0 ? fromHash : 0, true);
+  if (document.fonts && document.fonts.ready) {
+    document.fonts.ready.then(() => { layout(); wake(); });
+  }
+})();
+</script>
+</body>
+</html>
